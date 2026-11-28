@@ -320,6 +320,7 @@ The model is told when you change them.
 | `fallbackModel` | opus | The model CTM switches to past that limit, and back from once it has room again: an alias or a full model ID; `off` = no switch |
 | `resetCooldownMinutes` | 10 | Minimum time between two compact/clear/model switches (one shared gap), 0 = none |
 | `effortCooldownMinutes` | 10 | Minimum time between two effort changes, and between two Ultracode changes (each timed on its own), independent of the one above, 0 = none |
+| `limitsFile` | true | Write each reading of the limits to `ctm/limits.json` (see [The limits file](#the-limits-file)) |
 | `attachToPrompts` | true | Attach the figures to your own prompts |
 | `timeZone` | empty | IANA zone for every time shown, e.g. `Europe/Berlin`. Empty = automatic: `TZ`, then `/etc/localtime` or `/etc/timezone`, then the system zone, else UTC |
 
@@ -397,6 +398,56 @@ and it costs no tokens; it takes about 3 s and briefly a second `claude` process
   `as of HH:MM` – until a model response brings a newer one. Where no second `claude` can run or
   has no claude.ai login of its own (e.g. a cloud session, whose login the host manages), CTM keeps
   working with the session's own readings.
+
+## The limits file
+
+Each reading of the 5-hour and 7-day limits – a model response's or the server's – also goes to
+`~/.claude/ctm/limits.json` (`$CLAUDE_CONFIG_DIR/ctm/limits.json` where that is set; on Windows
+`%USERPROFILE%\.claude\ctm\limits.json`). Other programs on the machine – a status bar, a
+menu-bar item, a local dashboard of your agents – can show the account and its limits from it,
+with no login of their own, no request to the server and no tokens. On a team, everyone can build
+the view that suits them on the same file.
+
+```json
+{
+  "version": 1,
+  "account": "work",
+  "measuredAt": "2026-11-28T16:02:41.000Z",
+  "source": "response",
+  "fiveHour": { "percent": 12, "resetsAt": "2026-11-28T20:50:00.000Z" },
+  "sevenDay": { "percent": 16, "resetsAt": "2026-11-29T15:00:00.000Z" },
+  "writtenAt": "2026-11-28T16:03:05.000Z"
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `version` | `1`. A change that breaks readers gets a new number |
+| `account` | The account's short name as the account switcher shows it (its `label`), else the first word of the account's name in lower case; `null` where there is none. No email, token or ID |
+| `measuredAt` | When the reading was taken (ISO 8601, UTC) |
+| `source` | `response`: from the headers of a model response; `server`: from the usage meter (see [Readings from the server](#readings-from-the-server)) |
+| `fiveHour`, `sevenDay` | `percent`: used, 0–100; `resetsAt`: when the window resets (ISO 8601, UTC), `null` where unknown. The whole field is `null` where the reading has no such limit |
+| `writtenAt` | When CTM wrote the file |
+
+- **When**: every session with CTM checks every 30 s and writes once it has a reading newer than
+  the one written. While every session is idle, readings come only now and then (a wake-up
+  check, an idle update, your next prompt), so the file may be minutes or hours old –
+  `measuredAt` tells.
+- **One file, newest wins**: all sessions on the machine write the same file; a session leaves it
+  alone where it already holds a newer reading. Right after `/login` to another account nothing is
+  written until there is a reading for the new account.
+- **Never half a file**: CTM writes `limits.json.<session>.tmp` next to it and moves that over
+  `limits.json` in one step. Read `limits.json` only; ignore the `.tmp` files.
+- **Reading it**: a `resetsAt` in the past means the window has reset since – usage is lower now
+  than the file says. A `measuredAt` older than a few minutes means no session has had news since.
+  A failure to write never reaches anything else CTM does; the next check tries again.
+- **Off**: option `limitsFile` set to false. CTM then writes nothing; a file already there stays.
+
+For a quick look, e.g. in a shell prompt:
+
+```
+jq -r '"\(.account): 5h \(.fiveHour.percent)% · 7d \(.sevenDay.percent)%"' ~/.claude/ctm/limits.json
+```
 
 ## Notes
 

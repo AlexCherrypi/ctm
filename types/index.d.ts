@@ -20,12 +20,52 @@ export type KeptIdleUpdates = { session: string; idle: IdleWatch | null }
 // briefing instead. Kept so a fresh copy of the module does not take a quiet spell for that.
 export type KeptBriefing = { session: string; composed: boolean }
 
+// The /ctm pane: one bar for the context and one per limit, then the settings.
+export type PaneTone = 'ok' | 'high' | 'full'
+export type PaneBar = {
+  // 'context', or the limit as the readings name it ('five_hour', 'seven_day_scoped:Fable').
+  key: string
+  name: string
+  // 0–100: how full it is.
+  percent: number
+  // The figure beside the bar: "21%".
+  text: string
+  // The line under it: tokens and thresholds, or when it resets.
+  detail: string
+  // Where the pause or compact mark sits, in percent of the bar; 0: none.
+  mark: number
+  tone: PaneTone
+}
+export type PaneSettingKey = 'interval' | 'compact' | 'pause5h' | 'pause7d' | 'pausemodel'
+export type PaneSetting = {
+  key: PaneSettingKey
+  name: string
+  // As shown: "95%", "off (safety net 95%)", "350k (default)".
+  shown: string
+  // What the field holds: "95", "off", "350k".
+  raw: string
+  // Drawn dim after the field: the unit, "(default)", "safety net 95%"; '' none.
+  extra: string
+}
+export type PaneView = {
+  // "Sat 10:34": when the figures were taken.
+  at: string
+  bars: PaneBar[]
+  // Instead of the limit bars where there is no reading.
+  noLimits: string
+  settings: PaneSetting[]
+  // How the last action in the pane ended; '' none yet.
+  last: string
+  lastFailed: boolean
+}
+
 declare module 'claude-code' {
   interface PluginState {
     ctm: {
       wakeups: KeptWakeups
       idleUpdates: KeptIdleUpdates
       briefing: KeptBriefing
+      pane: Shaped<PaneView>
     }
   }
 }

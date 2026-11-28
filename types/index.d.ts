@@ -19,6 +19,12 @@ export type KeptIdleUpdates = { session: string; idle: IdleWatch | null }
 // Claude Code keeps plugins out of the system prompt it never does, and the blocks carry the
 // briefing instead. Kept so a fresh copy of the module does not take a quiet spell for that.
 export type KeptBriefing = { session: string; composed: boolean }
+// The automatic fallback: past the weekly limit of the model it ran on (kind, as the readings
+// name it, e.g. "seven_day_scoped:Fable"), the session runs on `to` instead of `from` until
+// that limit is below `mark` again or its window reset (resetsAt, ms; null: not known).
+// at: when CTM switched (ms).
+export type Fallback = { from: string; to: string; kind: string; mark: number; resetsAt: number | null; at: number }
+export type KeptFallback = { session: string; fallback: Fallback | null }
 
 // The /ctm pane: one bar for the context and one per limit, then the settings.
 export type PaneTone = 'ok' | 'high' | 'full'
@@ -65,6 +71,7 @@ declare module 'claude-code' {
       wakeups: KeptWakeups
       idleUpdates: KeptIdleUpdates
       briefing: KeptBriefing
+      fallback: KeptFallback
       pane: Shaped<PaneView>
     }
   }

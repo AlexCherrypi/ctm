@@ -1,6 +1,6 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
-import type { IdleWatch, KeptBriefing, KeptIdleUpdates, KeptWakeups, LimitKind, LimitWatch, PaneBar, PaneSetting, PaneSettingKey, PaneView } from '../types'
+import type { Fallback, IdleWatch, KeptBriefing, KeptFallback, KeptIdleUpdates, KeptWakeups, LimitKind, LimitWatch, PaneBar, PaneSetting, PaneSettingKey, PaneView } from '../types'
 
 // CTM – Context and Token Manager
 //
@@ -66,6 +66,7 @@ type Settings = {
   intervalMinutes?: number
   compactThreshold?: string // "300k", "300000", "30%" or "off"
   pauseAt?: Partial<Record<PauseKind, number>> // percent; 0 = off
+  fallbackModel?: string // the model a session falls back to past its own model's weekly limit; "off"
 }
 // A rate limit as a block shows it: from the server, or the host's own. asOf: a server
 // reading old enough to say when it was taken.
@@ -100,6 +101,8 @@ const STORE_SETTINGS = 'settings'
 const NAG_EVERY_MS = 30 * 60_000
 // The compact threshold where neither the person nor the model set one (userConfig's default).
 const DEFAULT_COMPACT_THRESHOLD = '350k'
+const DEFAULT_FALLBACK_MODEL = 'opus'
+const FALLBACK_RETRY_MS = 30 * 60_000
 // Built-in safety net: this close to a limit the blocks always ask the model to pause,
 // whatever is configured. Not a setting.
 const FALLBACK_PAUSE_AT: Record<PauseKind, number> = { five_hour: 95, seven_day: 97, model: 97 }
@@ -190,11 +193,18 @@ let ownSwitch: string | null = null // the model CTM's own /model asks for, whil
 let stepsOut = new Map<object, number>() // the model requests out now, each with when it went out
 let oldStepBackAt = Number.NEGATIVE_INFINITY // when the last one sent before the account switch came back
 let switcher: { at: number; present: boolean } | null = null // whether the account switcher's tools are there
+// The automatic fallback: past the weekly limit of the model it runs on, the session runs on
+// the fallback model until that limit has room again (see autoFallback).
+let fallback: Fallback | null = null
+let fallbackNote: string | null = null // told once with the next block: CTM switched back by itself
+let fallbackFailedAt = Number.NEGATIVE_INFINITY // a switch that failed is not tried again for FALLBACK_RETRY_MS
+let lastFallbackCheckAt = Number.NEGATIVE_INFINITY // the idle check after the limit's known reset
 
 // From userConfig, set in register
 let configIntervalMinutes = 3
 let configCompactThreshold = DEFAULT_COMPACT_THRESHOLD
 let configPauseAt: Record<PauseKind, number> = { five_hour: 0, seven_day: 0, model: 0 }
+let configFallbackModel = DEFAULT_FALLBACK_MODEL
 let cooldownMs = 10 * MINUTE // between two resets or model switches
 let effortCooldownMs = 10 * MINUTE // between two effort changes, and between two Ultracode changes
 let attachToPrompts = true
@@ -217,7 +227,7 @@ const INFO = [
   '- The header gives the current local date and time and the time zone; every later time is in that zone (HH:MM on the same day, otherwise with weekday and date).',
   '- Δ is the change since the previous CTM block you received – the header names when that was – never a running total. "Δ window reset" means the limit window reset in between.',
   '- The 5-hour and 7-day limits are account-wide: their Δ includes every parallel session of the account, not just yours. While you work they come with every model response; while something waits on them (a wake-up, idle updates, a subagent in the wake-up call), and for prompts and status requests once the newest reading is 3 min old, CTM reads them from the server (Claude Code\'s usage meter, no tokens). The newest reading counts; "as of HH:MM" marks an older server reading because a newer one failed.',
-  `- A line such as "7-day Fable limit" is a weekly limit of that model's own, beside the 7-day limit over all models. Only the server names it, no response does: while you work CTM reads it every ${SCOPED_GAP_MS / MINUTE} min, so "as of HH:MM" on it is normal. When it runs out it is that model that stops: another model (${T_SWITCH}) or another account may still have room. It has a pause threshold of its own (modelPauseAt in ${T_SETTINGS}), which counts for the model you run on; ${T_WAKEUP} with limit "model" waits for it.`,
+  `- A line such as "7-day Fable limit" is a weekly limit of that model's own, beside the 7-day limit over all models. Only the server names it, no response does: while you work CTM reads it every ${SCOPED_GAP_MS / MINUTE} min, so "as of HH:MM" on it is normal. When it runs out it is that model that stops: another model or another account may still have room. It has a pause threshold of its own (modelPauseAt in ${T_SETTINGS}), which counts for the model you run on. Past it CTM switches the session to the fallback model (fallbackModel, default ${DEFAULT_FALLBACK_MODEL}) at the end of the turn and tells you; you then decide whether to carry on there or to wait for the limit (${T_WAKEUP} with limit "model", which switches you back first). CTM switches back by itself once the limit has room again.`,
   '- When a limit climbs fast or is high, work more economically: fewer parallel subagents, read only what you need, compact earlier.',
   `- ${T_STATUS}: the current block on demand; refresh=true reads the limits anew from the server first (a few seconds, no tokens).`,
   `- ${T_IDLE}: blocks while you are idle as well (each one starts a new turn and costs quota; use sparingly, with maxMinutes).`,
@@ -230,7 +240,7 @@ const INFO = [
   '- If the user told you to stay on a model, an effort level or an Ultracode setting, do not change it yourself.',
   `- ${T_SETTINGS}: how often these blocks come (1–${MAX_INTERVAL_MINUTES} min), a compact threshold (tokens like 300k, or a % of the window), and pause thresholds for the 5-hour and 7-day limits and for the weekly limit of the model you run on. No arguments = show the current settings. Kept across sessions.`,
   '- Past the compact threshold the blocks remind you to compact: do it at the next clean point if your task allows it (a smaller context makes every further request cheaper on the limits) – never break off critical work for it.',
-  '- Built-in safety net, always active and not configurable: from 95% of the 5-hour limit and 97% of the 7-day limit the blocks ask you to pause, even with no pause threshold set – and from 97% of the weekly limit of the model you run on, to carry on with another model or account.',
+  '- Built-in safety net, always active and not configurable: from 95% of the 5-hour limit and 97% of the 7-day limit the blocks ask you to pause, even with no pause threshold set – and from 97% of the weekly limit of the model you run on, to carry on with another model (CTM switches to the fallback model by itself) or account.',
   `- Past a pause threshold the blocks ask you to pause – a request, not a hard stop: first finish anything that must not be left half-done (e.g. a config file deleted on a live server and not yet recreated, a migration midway), then at that clean point call ${T_WAKEUP} and end your turn; you are woken once the limit is back below. Do not start new work in between. You can also use ${T_WAKEUP} on your own, e.g. "wake me when the 5-hour window has reset".`,
   `- Subagents get these blocks too. A subagent cannot end its turn and be woken – its turn ending is its end – so for it ${T_WAKEUP} waits right inside the call and returns once the limit is back below. To give a subagent its own pause thresholds, put e.g. [CTM limits: 5h=70 7d=90] into its prompt (one of the two is enough; "off" leaves only the safety net); CTM takes the mark out and tells the subagent. Lower marks for helpers let the main agent keep going a little longer than they do.`,
 ].join('\n')
@@ -429,6 +439,12 @@ function describeSettings(): string {
     `- fiveHourPauseAt: ${pause('five_hour')}`,
     `- sevenDayPauseAt: ${pause('seven_day')}`,
     `- modelPauseAt: ${pause('model')} (the weekly limit of the model you run on, where the account has one)`,
+    `- fallbackModel: ${
+      fallbackModelSetting() === 'off'
+        ? 'off (past that limit the blocks ask you to switch or pause)'
+        : `${fallbackModelSetting()}${settings?.fallbackModel === undefined && fallbackModelSetting() === DEFAULT_FALLBACK_MODEL ? ' (default)' : ''} – past that limit CTM switches the session to it at the end of the turn, and back once the limit has room again`
+    }`,
+    ...(fallback ? [`- model fallback now: on ${fallback.to} instead of ${fallback.from} (the ${limitName(fallback.kind)})`] : []),
     `- briefing: ${
       composed
         ? 'in the system prompt'
@@ -456,6 +472,7 @@ type SettingsChange = {
   fiveHourPauseAt?: unknown
   sevenDayPauseAt?: unknown
   modelPauseAt?: unknown
+  fallbackModel?: unknown
 }
 
 // Applies what is given (null = back to the default); returns an error or null.
@@ -494,6 +511,14 @@ async function changeSettings($: EngineInterface, change: SettingsChange): Promi
     }
   }
   if (Object.keys(next.pauseAt!).length === 0) delete next.pauseAt
+
+  if (change.fallbackModel === null || change.fallbackModel === 'default') delete next.fallbackModel
+  else if (change.fallbackModel !== undefined) {
+    const raw = String(change.fallbackModel).trim()
+    const off = ['off', 'aus', 'none', ''].includes(raw.toLowerCase())
+    if (!off && !isModelName(raw)) return `fallbackModel must be a model alias or full model ID (see ${T_MODELS}), "off" or null.`
+    next.fallbackModel = off ? 'off' : raw
+  }
 
   await saveSettings($, next)
   return null
@@ -1148,8 +1173,9 @@ async function report($: EngineInterface, reason: string, recipient = 'main', { 
     }
     const agent = recipient === 'main' ? undefined : recipient
     const hasScoped = !agent && rateLimits.some(r => r.kind.startsWith(SCOPED))
-    for (const p of pastMarks(rateLimits, now, agent, hasScoped ? await sessionModel($) : null)) {
-      notes.push(pauseNote(p, now, agent, canSwitch))
+    const model = hasScoped ? await sessionModel($) : null
+    for (const p of pastMarks(rateLimits, now, agent, model)) {
+      notes.push(pauseNote(p, now, agent, canSwitch, p.pause === 'model' && model ? fallbackTarget(model, now) : null))
       marks.push(p.kind)
     }
   } else if (accountSwitchedAt > lastResponseAt) {
@@ -1170,6 +1196,16 @@ async function report($: EngineInterface, reason: string, recipient = 'main', { 
             : '.'),
       )
     }
+  }
+  if (recipient === 'main' && fallback) {
+    lines.push(
+      `Model fallback: on ${fallback.to} instead of ${fallback.from} since ${fmtAt(fallback.at, now)} – CTM switches ` +
+        `back once the ${limitName(fallback.kind)} is below ${fmtPercent(fallback.mark)} again.`,
+    )
+  }
+  if (recipient === 'main' && fallbackNote) {
+    lines.push(fallbackNote)
+    fallbackNote = null
   }
   for (const n of notes) lines.push(`⚑ ${n}`)
 
@@ -1217,7 +1253,7 @@ async function newlyPastMark($: EngineInterface, recipient: string, now: number)
 // What a block says past a pause mark – a request, never a hard stop: the main agent
 // pauses and arms a wake-up; a subagent cannot end its turn and be woken, so it waits
 // inside the wake-up call.
-function pauseNote(p: PastMark, now: number, agent?: string, canSwitch = false): string {
+function pauseNote(p: PastMark, now: number, agent?: string, canSwitch = false, fallbackTo: string | null = null): string {
   const name = limitName(p.kind)
   const what = p.own
     ? `your ${agent && p.pause !== 'model' && agentPauseAt.get(agent)?.[p.pause] !== undefined ? 'own ' : ''}pause threshold ${fmtPercent(p.mark)}`
@@ -1240,6 +1276,15 @@ function pauseNote(p: PastMark, now: number, agent?: string, canSwitch = false):
     const elsewhere = canSwitch
       ? ` or on another of the user's accounts whose ${model} limit has room (${T_SWITCHER_ACCOUNTS} shows each account's; ${T_SWITCHER_SWITCH} switches)`
       : ''
+    if (fallbackTo) {
+      return (
+        `${name} at ${fmtPercent(p.percent)} ≥ ${what}: this is the weekly limit of the model you run on${resets}. CTM ` +
+        `switches this session to ${fallbackTo} by itself at the end of this turn (automatic fallback). At the next clean ` +
+        'point – after anything that must not be left half-done – end your turn; you then get a message and decide ' +
+        `whether to carry on with ${fallbackTo} or to wait for this limit. (Only if the user wants this session to stay ` +
+        `on its model: fallbackModel "off" in ${T_SETTINGS} stops the switch.)`
+      )
+    }
     return (
       `${name} at ${fmtPercent(p.percent)} ≥ ${what}: this is the weekly limit of the model you run on${resets} – the other ` +
       `models have their own room. At the next clean point carry on with another model (${T_MODELS} lists them, ${T_SWITCH} ` +
@@ -1872,6 +1917,7 @@ async function watchTick($: EngineInterface): Promise<void> {
   const met: string[] = []
   const notes: string[] = []
   let moved = false
+  let backWhy: string | null = null // the wake-up for the limit the session fell back from
   for (const w of [...watches.values()]) {
     const before = w.resetsAt
     const why = watchMet(w, limits.find(r => r.kind === w.kind), now)
@@ -1881,16 +1927,20 @@ async function watchTick($: EngineInterface): Promise<void> {
     fired.push(w)
     met.push(`the ${limitName(w.kind)} is below ${fmtPercent(w.below)} again (${why})`)
     if (w.note) notes.push(w.note)
+    if (fallback && w.kind === fallback.kind) backWhy = why
   }
   if (fired.length === 0) {
     if (moved) await saveWatches($) // the reset time it learned survives a reload too
     return
   }
+  // Back on the old model before the model is woken: it carries on where it wanted to.
+  const back = backWhy ? await switchBack($, backWhy) : ''
   lastSent.set('main', now)
   busy = true // until turn.start / turn.complete take over
   await saveWatches($)
   try {
     const parts = [`[CTM] Limit wake-up: ${met.join('; ')}. You can carry on with your work.`]
+    if (back) parts.push(back)
     if (notes.length > 0) parts.push('', '--- Your note ---', ...notes)
     parts.push('', await report($, 'limit wake-up'))
     await submitOwn($, 'limit wake-up', parts.join('\n'))
@@ -1901,6 +1951,155 @@ async function watchTick($: EngineInterface): Promise<void> {
     await saveWatches($)
     busy = false
   }
+}
+
+// ---------------------------------------------------------------- The model fallback
+
+function fallbackModelSetting(): string {
+  return settings?.fallbackModel ?? configFallbackModel
+}
+
+// The model a session on `model` falls back to past that model's own weekly limit; null
+// where the fallback is off, would be the same model, or failed a short while ago. A
+// session on a 1M-context variant keeps that variant.
+function fallbackTarget(model: string, now: number): string | null {
+  const name = fallbackModelSetting()
+  if (!name || name === 'off' || now - fallbackFailedAt < FALLBACK_RETRY_MS) return null
+  if (model.toLowerCase().includes(name.replace(/\[\w+\]$/, '').toLowerCase())) return null
+  return /\[1m\]$/i.test(model) && !/\[\w+\]$/.test(name) ? `${name}[1m]` : name
+}
+
+async function saveFallback($: EngineInterface): Promise<void> {
+  const kept: KeptFallback = { session: await sessionId($), fallback: fallback ? { ...fallback } : null }
+  await safe(() => $.state.set(FALLBACK, kept))
+}
+
+async function setFallback($: EngineInterface, next: Fallback | null): Promise<void> {
+  fallback = next
+  await saveFallback($)
+}
+
+// Whether the limit a fallback waits on has room again: below the mark it passed, or its
+// window reset – as a wake-up goes by.
+function fallbackFree(f: Fallback, readings: readonly RateLimit[], now: number): string | null {
+  const w: LimitWatch = { kind: f.kind, below: f.mark, note: '', resetsAt: f.resetsAt }
+  const why = watchMet(w, readings.find(r => r.kind === f.kind), now)
+  f.resetsAt = w.resetsAt
+  return why
+}
+
+// Back to the model the session ran on before the fallback; returns the line for the model.
+async function switchBack($: EngineInterface, why: string): Promise<string> {
+  const f = fallback
+  if (!f) return ''
+  const sw = await switchModel($, f.from)
+  const now = await sessionModel($)
+  await setFallback($, null)
+  if (sw.ok) {
+    toast($, `CTM: back on ${now ?? f.from} – the ${limitName(f.kind)} has room again`)
+    return `[CTM] The ${limitName(f.kind)} has room again (${why}): CTM switched this session back from ${f.to} to ${now ?? f.from}.`
+  }
+  toast($, `CTM: the switch back to ${f.from} failed`)
+  return (
+    `[CTM] The ${limitName(f.kind)} has room again (${why}), but the switch back to ${f.from} failed. You are on ` +
+    `${now ?? f.to}; ${T_SWITCH} switches when you want to.`
+  )
+}
+
+// What the model is told right after the automatic fallback (or a failed attempt at it).
+async function fallbackMessage(
+  $: EngineInterface,
+  p: PastMark,
+  from: string,
+  to: string | null,
+  target: string,
+  failed: boolean,
+  now: number,
+): Promise<string> {
+  const resets = p.resetsAt !== null ? `; the window resets ${fmtAt(p.resetsAt, now)} (in ${fmtSpan(now, p.resetsAt)})` : ''
+  const head =
+    `[CTM] Automatic model fallback: the ${limitName(p.kind)} is at ${fmtPercent(p.percent)} ` +
+    `(≥ ${p.own ? 'your pause threshold' : 'the built-in safety threshold'} ${fmtPercent(p.mark)}${resets}).`
+  const canSwitch = await switcherPresent($, now)
+  const lines = to
+    ? [
+        `${head} This session now runs on ${to} instead of ${from}.${failed ? ' Your last request did not go through: pick up where it stopped.' : ''}`,
+        'Look at what you are working on and what is still open – your task, its notes or status file, the conversation – and decide:',
+        `- ${to} can do it well: carry on now.`,
+        `- It is so complex that you would rather leave it to ${from}: first finish anything that must not be left ` +
+          `half-done, then call ${T_WAKEUP} with limit "model" and end your turn. CTM wakes you once the limit has room ` +
+          `again and switches you back to ${from} first.`,
+        ...(canSwitch
+          ? [
+              `- Or, where you may switch accounts: another of the user's accounts whose ${p.kind.slice(SCOPED.length)} limit ` +
+                `has room (${T_SWITCHER_ACCOUNTS} shows it); after ${T_SWITCHER_SWITCH}, ${T_SWITCH} takes you back to ${from}.`,
+            ]
+          : []),
+        `If you carry on, CTM switches back to ${from} by itself once the limit has room again. If the user told you to ` +
+          `stay on ${from}, tell them and wait as above.`,
+      ]
+    : [
+        `${head} CTM tried to switch this session to ${target}, but that failed – you are still on ${from}.` +
+          `${failed ? ' Your last request did not go through.' : ''}`,
+        `Carry on with another model (${T_MODELS} lists them, ${T_SWITCH} switches)${canSwitch ? ' or on another account' : ''}, ` +
+          `or pause: finish anything that must not be left half-done, then call ${T_WAKEUP} (limit "model") and end your turn.`,
+      ]
+  return [...lines, '', await report($, 'model fallback')].join('\n')
+}
+
+// At the end of a main-agent turn. Past the weekly limit of the model it runs on, the
+// session switches to the fallback model and the model is told, so it decides whether to
+// carry on there or to wait for the limit. On the fallback, it switches back once that
+// limit has room again – silently: the next block says so. A turn the API ended (the
+// limit ran out mid-turn) takes a fresh server reading first.
+async function autoFallback($: EngineInterface, failed: boolean): Promise<void> {
+  if (busy || pending || awaiting) return
+  if (failed) await refreshLimits($, { demand: true })
+  const model = await sessionModel($)
+  if (!model || busy) return
+  await ensureSettings($)
+  const now = await $.clock.now()
+  const readings = limitsNow((await $.session.usage()).rateLimits, now)
+  if (fallback) {
+    if (model !== fallback.to) return setFallback($, null) // switched by hand: CTM leaves it be
+    if (watches.has(fallback.kind)) return // the wake-up switches back when it fires
+    const why = fallbackFree(fallback, readings, now)
+    if (why) fallbackNote = await switchBack($, why)
+    else await saveFallback($)
+    return
+  }
+  const past = pastMarks(readings, now, undefined, model).find(p => p.pause === 'model')
+  const target = past ? fallbackTarget(model, now) : null
+  if (!past || !target) return
+  const sw = await switchModel($, target)
+  const to = await sessionModel($)
+  const switched = sw.ok && to !== null && to !== model
+  if (switched) await setFallback($, { from: model, to: to!, kind: past.kind, mark: past.mark, resetsAt: past.resetsAt, at: now })
+  else fallbackFailedAt = now
+  toast($, switched ? `CTM: ${limitName(past.kind)} at ${fmtPercent(past.percent)} – switched to ${to}` : `CTM: automatic fallback to ${target} failed`)
+  lastSent.set('main', now)
+  busy = true // until turn.start / turn.complete take over
+  try {
+    await submitOwn($, 'model fallback', await fallbackMessage($, past, model, switched ? to : null, target, failed, now))
+  } catch {
+    busy = false
+  }
+}
+
+// While the session is idle on the fallback: once the limit's known reset has passed, a
+// server reading, and back to the old model if it has room – no turn starts for it.
+async function fallbackTick($: EngineInterface): Promise<void> {
+  const f = fallback
+  if (!f || busy || pending || awaiting || watches.has(f.kind) || f.resetsAt === null) return
+  const now = await $.clock.now()
+  if (now < f.resetsAt || now - lastFallbackCheckAt < intervalMs()) return
+  lastFallbackCheckAt = now
+  if (now - newestReadingAt() >= USAGE_GAP_MS) await refreshLimits($, { join: true })
+  if (busy || fallback !== f) return
+  if ((await sessionModel($)) !== f.to) return setFallback($, null)
+  const at = await $.clock.now()
+  const why = fallbackFree(f, limitsNow((await $.session.usage()).rateLimits, at), at)
+  if (why) fallbackNote = await switchBack($, why)
 }
 
 // ---------------------------------------------------------------- The ticker
@@ -1916,6 +2115,7 @@ async function tick($: EngineInterface): Promise<void> {
   try {
     await refreshWhileWaited($)
     await watchTick($)
+    await fallbackTick($)
     await idleTick($)
     // The pane's figures move with the readings and the clock.
     if (paneOpened) await refreshPane($)
@@ -1940,6 +2140,7 @@ async function ensureRunning($: EngineInterface): Promise<void> {
       resave = false // /clear gave the session a new id: keep them under it
       await saveWatches($)
       await saveIdle($)
+      await saveFallback($)
     }
     const now = await $.clock.now()
     if (ticker && now - lastTickAt < TICK_DEAD_MS) return
@@ -1954,6 +2155,7 @@ async function ensureRunning($: EngineInterface): Promise<void> {
 const WAKEUPS = { plugin: 'ctm', key: 'wakeups' } as const
 const IDLE_UPDATES = { plugin: 'ctm', key: 'idleUpdates' } as const
 const BRIEFING = { plugin: 'ctm', key: 'briefing' } as const
+const FALLBACK = { plugin: 'ctm', key: 'fallback' } as const
 
 async function sessionId($: EngineInterface): Promise<string> {
   return (await safe(() => $.session.id())) ?? ''
@@ -2003,11 +2205,17 @@ async function restoreState($: EngineInterface): Promise<void> {
   // need not render the system prompt anew): what an earlier copy saw still holds.
   const keptBriefing = (await safe(() => $.state.get(BRIEFING)))?.value as Partial<KeptBriefing> | undefined
   if (keptBriefing?.session === session && keptBriefing.composed === true) composed = true
+  // The session runs on the fallback model still: the switch back stays due.
+  const keptFallback = (await safe(() => $.state.get(FALLBACK)))?.value as Partial<KeptFallback> | undefined
+  const f = keptFallback?.session === session ? (keptFallback.fallback as Partial<Fallback> | null | undefined) : null
+  if (fallback === null && f && typeof f.from === 'string' && typeof f.to === 'string' && typeof f.kind === 'string' && typeof f.mark === 'number') {
+    fallback = { from: f.from, to: f.to, kind: f.kind, mark: f.mark, resetsAt: typeof f.resetsAt === 'number' ? f.resetsAt : null, at: typeof f.at === 'number' ? f.at : 0 }
+  }
 }
 
 // A subagent's settings call: only its own pause thresholds, which apply to it alone.
 async function changeAgentLimits($: EngineInterface, agent: string, change: SettingsChange): Promise<string> {
-  const others = (['intervalMinutes', 'compactThreshold', 'modelPauseAt'] as const).filter(k => k in change)
+  const others = (['intervalMinutes', 'compactThreshold', 'modelPauseAt', 'fallbackModel'] as const).filter(k => k in change)
   if (others.length > 0) {
     return (
       `CTM: ${others.join(', ')} ${others.length > 1 ? 'are' : 'is'} the main agent's to set; a subagent can set only ` +
@@ -2364,6 +2572,12 @@ export const register: Register = (on, options) => {
   configCompactThreshold = String(options.compactThreshold ?? DEFAULT_COMPACT_THRESHOLD).trim().toLowerCase()
   const pct = (v: unknown) => Math.min(100, Math.max(0, Number(v ?? 0) || 0))
   configPauseAt = { five_hour: pct(options.fiveHourPauseAt), seven_day: pct(options.sevenDayPauseAt), model: pct(options.modelPauseAt) }
+  const fb = String(options.fallbackModel ?? '').trim()
+  configFallbackModel = !fb ? DEFAULT_FALLBACK_MODEL : ['off', 'aus', 'none'].includes(fb.toLowerCase()) || !isModelName(fb) ? 'off' : fb
+  fallback = null
+  fallbackNote = null
+  fallbackFailedAt = Number.NEGATIVE_INFINITY
+  lastFallbackCheckAt = Number.NEGATIVE_INFINITY
   settings = null
   lastNagAt = Number.NEGATIVE_INFINITY
   lastWatchCheckAt = 0
@@ -2507,6 +2721,9 @@ export const register: Register = (on, options) => {
         `and wait for the limit with ${T_WAKEUP}.\n` +
         '- modelPauseAt (percent, "off"): the same for the weekly limit of the model you run on (e.g. the "7-day Fable ' +
         'limit"), where the account has one – past it the blocks ask you to carry on with another model or account, or to pause.\n' +
+        `- fallbackModel (alias or model ID, "off"; default ${DEFAULT_FALLBACK_MODEL}): past that limit CTM switches the ` +
+        'session to this model at the end of the turn, and back once the limit has room again. "off" only when the user ' +
+        'wants the session to stay on its model.\n' +
         'A subagent can set only its own fiveHourPauseAt / sevenDayPauseAt: they apply to it alone.',
       inputSchema: {
         type: 'object',
@@ -2516,6 +2733,7 @@ export const register: Register = (on, options) => {
           fiveHourPauseAt: { type: ['number', 'string', 'null'], description: 'Percent 1–100, "off" or null.' },
           sevenDayPauseAt: { type: ['number', 'string', 'null'], description: 'Percent 1–100, "off" or null.' },
           modelPauseAt: { type: ['number', 'string', 'null'], description: 'Percent 1–100, "off" or null.' },
+          fallbackModel: { type: ['string', 'null'], description: 'A model alias or full model ID, "off" or null.' },
         },
         additionalProperties: false,
       },
@@ -2740,7 +2958,7 @@ export const register: Register = (on, options) => {
   on('command.run', { command: 'ctm' }, async ($, e) => {
     const [what = '', raw = ''] = e.args.trim().toLowerCase().split(/\s+/)
     const value = raw === 'default' ? null : raw
-    const key = (PANE_KEYS as Record<string, keyof SettingsChange | undefined>)[what]
+    const key = what === 'fallback' ? 'fallbackModel' : (PANE_KEYS as Record<string, keyof SettingsChange | undefined>)[what]
     if (what === 'show') {
       await ensureSettings($)
       return { text: describeSettings() }
@@ -2749,7 +2967,8 @@ export const register: Register = (on, options) => {
       return {
         text:
           'Usage: /ctm (opens the pane) · /ctm show · /ctm interval 5 · /ctm compact 300k|30%|off|default · ' +
-          '/ctm pause5h 80|off|default · /ctm pause7d 90|off|default · /ctm pausemodel 90|off|default',
+          '/ctm pause5h 80|off|default · /ctm pause7d 90|off|default · /ctm pausemodel 90|off|default · ' +
+          '/ctm fallback opus|off|default',
       }
     }
     if (key) {
@@ -2955,6 +3174,10 @@ export const register: Register = (on, options) => {
       } else {
         $.clock.after(RESET_DELAY_MS, () => void runReset($))
       }
+    } else if (!e.isAborted) {
+      // Past the weekly limit of the model it runs on: the fallback model (and back).
+      const failed = e.reason === 'error'
+      $.clock.after(RESET_DELAY_MS, () => void safe(() => autoFallback($, failed)))
     }
     return r
   })
@@ -3025,7 +3248,7 @@ export const register: Register = (on, options) => {
   on('tool.call', { tool: T_SETTINGS }, async ($, e) => {
     const input = e as unknown as SettingsChange
     const change: SettingsChange = {}
-    for (const k of ['intervalMinutes', 'compactThreshold', 'fiveHourPauseAt', 'sevenDayPauseAt', 'modelPauseAt'] as const) {
+    for (const k of ['intervalMinutes', 'compactThreshold', 'fiveHourPauseAt', 'sevenDayPauseAt', 'modelPauseAt', 'fallbackModel'] as const) {
       if (k in input) change[k] = input[k]
     }
     await refreshForBlock($)
@@ -3060,7 +3283,9 @@ export const register: Register = (on, options) => {
     const below =
       typeof input.belowPercent === 'number'
         ? input.belowPercent
-        : pauseAtFor(pause, agent) > 0
+        : pause === 'model' && fallback
+          ? fallback.mark
+          : pauseAtFor(pause, agent) > 0
           ? pauseAtFor(pause, agent)
           : FALLBACK_PAUSE_AT[pause]
     if (!(below > 0 && below <= 100)) return { deny: 'CTM: belowPercent must be from 1 to 100.' }
@@ -3068,9 +3293,10 @@ export const register: Register = (on, options) => {
     const now = await $.clock.now()
     const u = await $.session.usage({ breakdown: 'summary' })
     const readings = limitsNow(u.rateLimits, now)
-    // "model": the limit the readings name for the model the session runs on.
+    // "model": the limit the readings name for the model the session runs on – on the
+    // fallback, the one of the model it fell back from.
     const model = pause === 'model' ? await sessionModel($) : null
-    const kind = pause === 'model' ? readings.find(x => isLimitOfModel(x.kind, model))?.kind : pause
+    const kind = pause === 'model' ? (fallback?.kind ?? readings.find(x => isLimitOfModel(x.kind, model))?.kind) : pause
     if (!kind) {
       return { deny: `CTM: the readings name no weekly limit of its own for the model you run on (${model ?? 'unknown'}) – it counts toward the 7-day limit only.` }
     }
@@ -3127,7 +3353,7 @@ export const register: Register = (on, options) => {
         `CTM: wake-up armed for the ${limitName(kind)} below ${fmtPercent(below)} (now ${fmtPercent(r.percentUsed)}` +
         `${r.resetsAt ? `, window resets ${fmtAt(Date.parse(r.resetsAt), now)}` : ''}). CTM checks every ` +
         `${intervalMinutes()} min while you are idle. End your turn now; you will get a message when it is time ` +
-        'to carry on.',
+        `to carry on${fallback && kind === fallback.kind ? `, and CTM switches you back to ${fallback.from} first` : ''}.`,
     }
   }).catch(() => ({ deny: 'CTM: could not arm the wake-up.' }))
 

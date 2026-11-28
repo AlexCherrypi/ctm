@@ -24,6 +24,8 @@ const MODEL_IDS: Record<string, string> = {
   opus: 'claude-opus-5-5',
   haiku: 'claude-haiku-5-5',
   'claude-haiku-5-5': 'claude-haiku-5-5',
+  fable: 'claude-fable-5-2',
+  'claude-fable-5-2': 'claude-fable-5-2',
 }
 
 const LEVELS = ['low', 'medium', 'high', 'xhigh', 'max']
@@ -1743,6 +1745,7 @@ describe('server readings', () => {
   const refresh = async ($: Engine) => String((await $.tool.call({ tool: 'mcp__ctm__status', refresh: true } as never)).result)
   const start = async ($: Engine, on: On) => {
     on('session.start', () => ({ cwd: '/' }) as never)
+    on('turn.complete', () => ({ text: '' }) as never)
     await $.session.start({ cwd: '/' } as never)
   }
 
@@ -1938,10 +1941,11 @@ describe('server readings', () => {
     expect(seen.usageFetches.length).toBe(1)
   })
 
-  test('past modelPauseAt the block asks to carry on with another model – only on that model', { options: { timeZone: 'UTC' } }, async ($, on) => {
+  test('fallbackModel "off": past modelPauseAt the block asks to carry on with another model – only on that model', { options: { timeZone: 'UTC' } }, async ($, on) => {
     const seen = world(on)
-    mock.store(on, { settings: { compactThreshold: 'off', pauseAt: { model: 90 } } })
-    mock.clock(on, { now: NINE })
+    mock.store(on, { settings: { compactThreshold: 'off', pauseAt: { model: 90 }, fallbackModel: 'off' } })
+    const clock = mock.clock(on, { now: NINE })
+    on('turn.complete', () => ({ text: '' }) as never)
     seen.server.current = withFable(92)
     const onOpus = await status($) // the session runs on Opus: Fable's limit does not hold it back
     expect(onOpus).toContain('7-day Fable limit: 92% used')
@@ -1953,6 +1957,145 @@ describe('server readings', () => {
     expect(r).toContain('call mcp__ctm__limit_wakeup (limit "model")')
     expect(r).not.toContain('account-switcher') // not installed here
     expect(String((await $.tool.call({ tool: 'mcp__ctm__status', agentId: 'sub-1' } as never)).result)).not.toContain('⚑') // main agent only
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.commands.some(c => c.startsWith('model'))).toBe(false) // no automatic switch
+  })
+
+  test('past the model\'s own limit CTM falls back to Opus at the end of the turn and tells the model', { options: { timeZone: 'UTC' } }, async ($, on) => {
+    const seen = world(on)
+    mock.store(on, { settings: { compactThreshold: 'off' } })
+    const clock = mock.clock(on, { now: NINE })
+    await start($, on)
+    seen.model.current = 'claude-fable-5-2'
+    seen.server.current = withFable(98)
+    expect(await status($)).toMatch(
+      /⚑ 7-day Fable limit at 98% ≥ the built-in safety threshold 97%[^\n]*: this is the weekly limit of the model you run on \(the window resets Mon 10-12 at 09:00\)\. CTM switches this session to opus by itself at the end of this turn/,
+    )
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.commands).toContain('model opus')
+    expect(seen.model.current).toBe('claude-opus-5-5')
+    expect(seen.prompts).toHaveLength(1)
+    const told = seen.prompts[0]!
+    expect(told).toContain('[CTM] Automatic model fallback: the 7-day Fable limit is at 98% (≥ the built-in safety threshold 97%; the window resets Mon 10-12 at 09:00')
+    expect(told).toContain('This session now runs on claude-opus-5-5 instead of claude-fable-5-2.')
+    expect(told).toContain('call mcp__ctm__limit_wakeup with limit "model" and end your turn')
+    expect(told).toContain('Model fallback: on claude-opus-5-5 instead of claude-fable-5-2 since')
+    expect(told).not.toContain('⚑') // on Opus the Fable limit holds nothing back
+    expect(told).not.toContain('Your last request did not go through')
+    // Another turn end on the fallback while the limit is still full: nothing more.
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.prompts).toHaveLength(1)
+    expect(seen.commands.filter(c => c.startsWith('model'))).toEqual(['model opus'])
+  })
+
+  test('waiting on the fallback: limit_wakeup "model" waits for the old model\'s limit and switches back first', { options: { timeZone: 'UTC' } }, async ($, on) => {
+    const seen = world(on)
+    mock.store(on, { settings: { compactThreshold: 'off', intervalMinutes: 60 } })
+    const clock = mock.clock(on, { now: NINE })
+    const week = (percent: number, resets_at: string) => meter(30, { limits: [{ kind: 'session' }, { kind: 'weekly_all' }, { ...fable(percent), resets_at }] })
+    await start($, on)
+    seen.model.current = 'claude-fable-5-2'
+    seen.server.current = week(99, '2026-10-08T12:00:00.000Z')
+    await status($)
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.model.current).toBe('claude-opus-5-5')
+    const r = String((await $.tool.call({ tool: 'mcp__ctm__limit_wakeup', limit: 'model', note: 'Go on with the refactoring.' } as never)).result)
+    expect(r).toContain('wake-up armed for the 7-day Fable limit below 97%')
+    expect(r).toContain('CTM switches you back to claude-fable-5-2 first')
+    await $.turn.complete(turn) // the model ends its turn: no switch back while the wake-up waits
+    await clock.advance(2_000)
+    expect(seen.model.current).toBe('claude-opus-5-5')
+    seen.server.current = week(0, '2026-10-15T12:00:00.000Z')
+    await clock.advance(3 * 60 * 60_000) // past 12:00, its reset
+    expect(seen.model.current).toBe('claude-fable-5-2')
+    expect(seen.prompts).toHaveLength(2)
+    expect(seen.prompts[1]).toMatch(/Limit wake-up: the 7-day Fable limit is below 97% again/)
+    expect(seen.prompts[1]).toContain('CTM switched this session back from claude-opus-5-5 to claude-fable-5-2.')
+    expect(seen.prompts[1]).toContain('Go on with the refactoring.')
+    expect(seen.prompts[1]).not.toContain('Model fallback: on')
+  })
+
+  test('carrying on with the fallback: back on the old model at a turn end once its limit has room, told in the next block', { options: { timeZone: 'UTC' } }, async ($, on) => {
+    const seen = world(on)
+    mock.store(on, { settings: { compactThreshold: 'off' } })
+    const clock = mock.clock(on, { now: NINE })
+    await start($, on)
+    seen.model.current = 'claude-fable-5-2'
+    seen.server.current = withFable(97)
+    await status($)
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.model.current).toBe('claude-opus-5-5')
+    seen.server.current = withFable(40) // e.g. after a switch to an account with room
+    await clock.advance(4 * 60_000)
+    await status($) // a fresh server reading
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.model.current).toBe('claude-fable-5-2')
+    expect(seen.prompts).toHaveLength(1) // silently: no turn for it
+    expect(await status($)).toContain(
+      '[CTM] The 7-day Fable limit has room again (it is at 40%): CTM switched this session back from claude-opus-5-5 to claude-fable-5-2.',
+    )
+    expect(await status($)).not.toContain('has room again') // once
+  })
+
+  test('a switch by hand on the fallback ends it: CTM does not switch back on its own', { options: { timeZone: 'UTC' } }, async ($, on) => {
+    const seen = world(on)
+    mock.store(on, { settings: { compactThreshold: 'off' } })
+    const clock = mock.clock(on, { now: NINE })
+    await start($, on)
+    seen.model.current = 'claude-fable-5-2'
+    seen.server.current = withFable(99)
+    await status($)
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    seen.model.current = 'claude-sonnet-5-5' // the person's own /model
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(await status($)).not.toContain('Model fallback')
+    seen.server.current = withFable(10)
+    await clock.advance(4 * 60_000)
+    await status($)
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.model.current).toBe('claude-sonnet-5-5')
+  })
+
+  test('a turn the API ended: a fresh reading first, then the fallback', { options: { timeZone: 'UTC' } }, async ($, on) => {
+    const seen = world(on)
+    mock.store(on, { settings: { compactThreshold: 'off' } })
+    const clock = mock.clock(on, { now: NINE })
+    await start($, on)
+    seen.model.current = 'claude-fable-5-2'
+    seen.server.current = withFable(90)
+    expect(await status($)).not.toContain('⚑')
+    seen.server.current = withFable(100) // ran out mid-turn
+    await clock.advance(60_000)
+    await $.turn.complete({ ...(turn as object), reason: 'error' } as never)
+    await clock.advance(2_000)
+    expect(seen.model.current).toBe('claude-opus-5-5')
+    expect(seen.prompts[0]).toContain('the 7-day Fable limit is at 100%')
+    expect(seen.prompts[0]).toContain('Your last request did not go through: pick up where it stopped.')
+  })
+
+  test('fallbackModel: the settings show it, the model or /ctm fallback changes it', { options: { timeZone: 'UTC' } }, async ($, on) => {
+    const seen = world(on)
+    mock.store(on, { settings: { compactThreshold: 'off' } })
+    mock.clock(on, { now: NINE })
+    seen.model.current = 'claude-fable-5-2'
+    seen.server.current = withFable(99)
+    expect(String((await $.tool.call({ tool: 'mcp__ctm__settings' } as never)).result)).toContain('- fallbackModel: opus (default) – past that limit CTM switches')
+    expect((await $.tool.call({ tool: 'mcp__ctm__settings', fallbackModel: 'two words' } as never)).deny).toMatch(/fallbackModel must be/)
+    const r = String((await $.tool.call({ tool: 'mcp__ctm__settings', fallbackModel: 'sonnet' } as never)).result)
+    expect(r).toContain('- fallbackModel: sonnet – past')
+    expect(r).toContain('CTM switches this session to sonnet by itself')
+    const off = (await $.command.run({ command: 'ctm', args: 'fallback off' } as never)) as { text?: string }
+    expect(String(off.text)).toContain('- fallbackModel: off')
+    expect(String(off.text)).toContain('carry on with another model')
   })
 
   test('from 97% of the model\'s own limit the block asks with no threshold set; the settings name it', async ($, on) => {

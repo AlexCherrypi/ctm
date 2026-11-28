@@ -33,7 +33,10 @@ Context window: 327k of 1.00M tokens used (33%), Δ +12k · auto-compact at 967k
   brings it – only the server names it (`rate_limits.limits[]` of kind `weekly_scoped`, else
   `model_scoped[]`). So while the model works, CTM reads the server again once its last reading
   is 10 minutes old, and in between the line says `as of HH:MM`. It has a pause threshold of
-  its own, `modelPauseAt` (see [Thresholds and wake-ups](#thresholds-and-wake-ups)).
+  its own, `modelPauseAt`, and past it CTM falls back to another model by itself (see
+  [Thresholds and wake-ups](#thresholds-and-wake-ups)). While it runs on that model, a line
+  says so: `Model fallback: on claude-opus-5-5 instead of claude-fable-5-2 since 12:30 – CTM
+  switches back once the 7-day Fable limit is below 97% again.`
 - **Δ**: one per figure – context in tokens, each limit in points – always for that one window
   only, never a running total. `Δ window reset …` means the limit window reset inside it.
   Nothing is kept across sessions.
@@ -74,7 +77,7 @@ legend is then in the system prompt as usual.
   limits is 3 minutes old it reads them anew from the server first, and `refresh: true` does so at
   once (a few seconds, no tokens; at most every 30 s).
 - `mcp__ctm__idle_updates` `{ enabled, maxMinutes? }` – idle updates on/off for this session.
-- `mcp__ctm__settings` `{ intervalMinutes?, compactThreshold?, fiveHourPauseAt?, sevenDayPauseAt?, modelPauseAt? }` –
+- `mcp__ctm__settings` `{ intervalMinutes?, compactThreshold?, fiveHourPauseAt?, sevenDayPauseAt?, modelPauseAt?, fallbackModel? }` –
   shows (no arguments) or changes the settings; `null` puts one back to its default. From a
   subagent it sets only that subagent's own `fiveHourPauseAt` / `sevenDayPauseAt`.
 - `mcp__ctm__limit_wakeup` `{ limit, belowPercent?, note?, cancel? }` – arms a wake-up for when the
@@ -210,11 +213,27 @@ settings, or arms or fires a limit wake-up.
 - **The model's own weekly limit** (`modelPauseAt`, in percent; off by default): where the account
   has a weekly limit for the model the session runs on (e.g. the `7-day Fable limit` in a session
   on Fable), this threshold counts for it – and a built-in **97%** always does. Past it only that
-  model runs out, so the line asks the model to carry on with another model
+  model runs out, so CTM **falls back** to another model by itself (see the next point). With
+  `fallbackModel` `off`, the line asks the model to carry on with another model
   (`mcp__ctm__switch_model`) or, with the account switcher installed, on another account whose
   limit for the model has room; only if neither is possible, to pause and arm
   `mcp__ctm__limit_wakeup` with `limit: "model"`. Another model's limit never holds the session
   back, and subagents get the line but no request (their model may be another one).
+- **Automatic model fallback** (`fallbackModel`, default `opus`; `off` turns it off): past that
+  mark the line tells the model that CTM switches the session at the end of the turn, so it ends
+  its turn at the next clean point. Then CTM switches to the fallback model (a session on a 1M
+  variant keeps it: `opus[1m]`) and sends the model a message: it now runs on Opus instead of
+  Fable, and should look at what it is working on and what is still open, and decide. Either
+  Opus can do it, and it carries on, or the work is so hard it would rather leave it to Fable.
+  Then it finishes what must not be left half-done, arms `mcp__ctm__limit_wakeup` with
+  `limit: "model"` (on the fallback that waits for the limit of the model it fell back from)
+  and ends its turn. When that wake-up fires, CTM switches back to Fable first, then wakes it. If
+  it carries on, CTM switches back by itself once the limit has room again: at the end of a turn,
+  or, while the session is idle, once the limit's window has reset. No turn starts for it; the
+  next block says so. A turn the API ended (the limit ran out mid-turn) gets a fresh server
+  reading first. A model switched by hand ends the fallback: CTM leaves that choice alone. If the
+  switch fails, the model gets the old request (another model, another account or pause), and
+  CTM tries again after 30 minutes at the earliest.
 - **Limit wake-up**: while the model is idle, CTM checks every `intervalMinutes` whether the limit
   is back below the mark – because its window reset, or because it dropped – and then wakes the
   model with a message (plus its own note). The model can also arm one on its own, e.g. "wake me
@@ -281,6 +300,7 @@ language setting, else the locale).
 /ctm pause5h 80               pause at 80% of the 5-hour limit (also off, default)
 /ctm pause7d 90               pause at 90% of the 7-day limit
 /ctm pausemodel 90            at 90% of the weekly limit of the model the session runs on (e.g. Fable's)
+/ctm fallback sonnet          past that limit, fall back to Sonnet instead of Opus (also off, default)
 ```
 
 The model is told when you change them.
@@ -294,6 +314,7 @@ The model is told when you change them.
 | `fiveHourPauseAt` | 0 | Pause threshold for the 5-hour limit in percent, 0 = off |
 | `sevenDayPauseAt` | 0 | Pause threshold for the 7-day limit in percent, 0 = off |
 | `modelPauseAt` | 0 | Pause threshold for the weekly limit of the model the session runs on (e.g. Fable's), in percent, 0 = off |
+| `fallbackModel` | opus | The model CTM switches to past that limit, and back from once it has room again: an alias or a full model ID; `off` = no switch |
 | `resetCooldownMinutes` | 10 | Minimum time between two compact/clear/model switches (one shared gap), 0 = none |
 | `effortCooldownMinutes` | 10 | Minimum time between two effort changes, and between two Ultracode changes (each timed on its own), independent of the one above, 0 = none |
 | `attachToPrompts` | true | Attach the figures to your own prompts |

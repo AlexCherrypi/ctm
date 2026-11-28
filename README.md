@@ -66,7 +66,7 @@ legend is then in the system prompt as usual.
 | On every prompt you send | The current figures (turn off with `attachToPrompts`). |
 | While it works | At most every `intervalMinutes` (default 3, changeable by the model and by you) on a tool result, tracked per agent – and at once on the next tool result when a pause threshold is newly passed. |
 | While idle, if it turned that on | A wake-up prompt with the figures every `intervalMinutes` (each starts a turn). |
-| After a CTM compact/clear/model switch/effort or Ultracode change | What happened, the model and effort it now runs on, the CTM briefing, its resume prompt and the current figures. |
+| After a CTM compact/clear/model switch/effort or Ultracode change | What happened, the model and effort it now runs on, its resume prompt and the current figures. The briefing is not repeated there: it is in the system prompt (only where an organization keeps plugins out of it does the message carry it). |
 
 ## Tools for the model
 

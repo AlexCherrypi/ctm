@@ -1559,7 +1559,11 @@ function describeJob(job: {
 }
 
 async function resetMessage($: EngineInterface, job: PendingReset, note: string): Promise<string> {
-  briefed = true // it carries the briefing itself
+  // The briefing is in the system prompt, which a compact and a clear leave as it is: saying
+  // it again here only makes the message long. Where prompt.compose does not reach CTM (see
+  // `composed`) the message carries it, as the blocks do.
+  const brief = !composed
+  if (brief) briefed = true
   const model = (await safe(() => $.session.model())) ?? null
   const effort = await currentEffort($)
   return [
@@ -1568,8 +1572,7 @@ async function resetMessage($: EngineInterface, job: PendingReset, note: string)
       ? [`Current model: ${model}${effort ? `, effort ${effort}` : ''}${lastUltracode === null ? '' : `, Ultracode ${lastUltracode ? 'on' : 'off'}`}`]
       : []),
     '',
-    INFO,
-    '',
+    ...(brief ? [INFO, ''] : []),
     '--- Your resume prompt ---',
     job.resumePrompt,
     '',

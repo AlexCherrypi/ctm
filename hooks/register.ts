@@ -64,7 +64,7 @@ type Snapshot = {
 type Settings = {
   intervalMinutes?: number
   compactThreshold?: string // "300k", "300000", "30%" or "off"
-  pauseAt?: Partial<Record<LimitKind, number>> // percent; 0 = off
+  pauseAt?: Partial<Record<PauseKind, number>> // percent; 0 = off
 }
 // A rate limit as a block shows it: from the server, or the host's own. asOf: a server
 // reading old enough to say when it was taken.
@@ -72,6 +72,9 @@ type RateLimit = { kind: string; percentUsed: number; resetsAt?: string; asOf?: 
 // From the server: the 5-hour and 7-day limit, and each weekly limit of one model's own
 // (kind SCOPED + its name, e.g. "seven_day_scoped:Fable"), which only the server names.
 type ServerLimit = { kind: string; percentUsed: number; resetsAt?: string }
+// What a pause threshold is set for: the two windows, and the weekly limit of the model the
+// session runs on (whichever model that is), where the account has one.
+type PauseKind = LimitKind | 'model'
 type ServerReading = { at: number; account: string | null; limits: ServerLimit[] }
 
 const PREFIX = 'mcp__ctm__'
@@ -98,7 +101,7 @@ const NAG_EVERY_MS = 30 * 60_000
 const DEFAULT_COMPACT_THRESHOLD = '350k'
 // Built-in safety net: this close to a limit the blocks always ask the model to pause,
 // whatever is configured. Not a setting.
-const FALLBACK_PAUSE_AT: Record<LimitKind, number> = { five_hour: 95, seven_day: 97 }
+const FALLBACK_PAUSE_AT: Record<PauseKind, number> = { five_hour: 95, seven_day: 97, model: 97 }
 const MAX_INTERVAL_MINUTES = 60
 // A subagent waiting in limit_wakeup checks the limits again after each step; short
 // enough that it stops soon after its signal aborts (a hook still running 5 s after
@@ -156,7 +159,7 @@ let restored = false // the wake-ups and idle updates kept in $.state are taken 
 let settings: Settings | null = null // loaded from $.store on first use
 let lastNagAt = Number.NEGATIVE_INFINITY
 let lastWatchCheckAt = 0
-const watches = new Map<LimitKind, LimitWatch>()
+const watches = new Map<string, LimitWatch>()
 const agentPauseAt = new Map<string, Partial<Record<LimitKind, number>>>() // subagent -> its own pause thresholds
 let waitingAgents = 0 // subagents waiting inside limit_wakeup
 let lastDrop: string | null = null // why the engine last dropped one of CTM's own prompts
@@ -189,7 +192,7 @@ let switcher: { at: number; present: boolean } | null = null // whether the acco
 // From userConfig, set in register
 let configIntervalMinutes = 3
 let configCompactThreshold = DEFAULT_COMPACT_THRESHOLD
-let configPauseAt: Record<LimitKind, number> = { five_hour: 0, seven_day: 0 }
+let configPauseAt: Record<PauseKind, number> = { five_hour: 0, seven_day: 0, model: 0 }
 let cooldownMs = 10 * MINUTE // between two resets or model switches
 let effortCooldownMs = 10 * MINUTE // between two effort changes, and between two Ultracode changes
 let attachToPrompts = true
@@ -212,7 +215,7 @@ const INFO = [
   '- The header gives the current local date and time and the time zone; every later time is in that zone (HH:MM on the same day, otherwise with weekday and date).',
   '- Δ is the change since the previous CTM block you received – the header names when that was – never a running total. "Δ window reset" means the limit window reset in between.',
   '- The 5-hour and 7-day limits are account-wide: their Δ includes every parallel session of the account, not just yours. While you work they come with every model response; while something waits on them (a wake-up, idle updates, a subagent in the wake-up call), and for prompts and status requests once the newest reading is 3 min old, CTM reads them from the server (Claude Code\'s usage meter, no tokens). The newest reading counts; "as of HH:MM" marks an older server reading because a newer one failed.',
-  `- A line such as "7-day Fable limit" is a weekly limit of that model's own, beside the 7-day limit over all models. Only the server names it, no response does: while you work CTM reads it every ${SCOPED_GAP_MS / MINUTE} min, so "as of HH:MM" on it is normal. When it runs out it is that model that stops: another model (${T_SWITCH}) or another account may still have room.`,
+  `- A line such as "7-day Fable limit" is a weekly limit of that model's own, beside the 7-day limit over all models. Only the server names it, no response does: while you work CTM reads it every ${SCOPED_GAP_MS / MINUTE} min, so "as of HH:MM" on it is normal. When it runs out it is that model that stops: another model (${T_SWITCH}) or another account may still have room. It has a pause threshold of its own (modelPauseAt in ${T_SETTINGS}), which counts for the model you run on; ${T_WAKEUP} with limit "model" waits for it.`,
   '- When a limit climbs fast or is high, work more economically: fewer parallel subagents, read only what you need, compact earlier.',
   `- ${T_STATUS}: the current block on demand; refresh=true reads the limits anew from the server first (a few seconds, no tokens).`,
   `- ${T_IDLE}: blocks while you are idle as well (each one starts a new turn and costs quota; use sparingly, with maxMinutes).`,
@@ -223,9 +226,9 @@ const INFO = [
   `- ${T_ULTRACODE}: turns Ultracode (multi-agent workflows on every substantive task) on or off for this session, from the end of your turn on, then you carry on. It does not depend on the effort. Turn it on for exhaustive work – broad audits, migrations, hard multi-part problems – and off for routine work or when a limit runs high: workflows cost far more quota.`,
   `- ${T_REMOTE}: turns Remote Control (this session controlled from the phone or claude.ai/code) on or off at the end of your turn; you then get the result – including the engine's answer if it failed – and carry on. Use it when the user or your instructions ask for it. ${T_REMOTE_STATUS}: whether Remote Control is on right now.`,
   '- If the user told you to stay on a model, an effort level or an Ultracode setting, do not change it yourself.',
-  `- ${T_SETTINGS}: how often these blocks come (1–${MAX_INTERVAL_MINUTES} min), a compact threshold (tokens like 300k, or a % of the window), and pause thresholds for the 5-hour and 7-day limits. No arguments = show the current settings. Kept across sessions.`,
+  `- ${T_SETTINGS}: how often these blocks come (1–${MAX_INTERVAL_MINUTES} min), a compact threshold (tokens like 300k, or a % of the window), and pause thresholds for the 5-hour and 7-day limits and for the weekly limit of the model you run on. No arguments = show the current settings. Kept across sessions.`,
   '- Past the compact threshold the blocks remind you to compact: do it at the next clean point if your task allows it (a smaller context makes every further request cheaper on the limits) – never break off critical work for it.',
-  '- Built-in safety net, always active and not configurable: from 95% of the 5-hour limit and 97% of the 7-day limit the blocks ask you to pause, even with no pause threshold set.',
+  '- Built-in safety net, always active and not configurable: from 95% of the 5-hour limit and 97% of the 7-day limit the blocks ask you to pause, even with no pause threshold set – and from 97% of the weekly limit of the model you run on, to carry on with another model or account.',
   `- Past a pause threshold the blocks ask you to pause – a request, not a hard stop: first finish anything that must not be left half-done (e.g. a config file deleted on a live server and not yet recreated, a migration midway), then at that clean point call ${T_WAKEUP} and end your turn; you are woken once the limit is back below. Do not start new work in between. You can also use ${T_WAKEUP} on your own, e.g. "wake me when the 5-hour window has reset".`,
   `- Subagents get these blocks too. A subagent cannot end its turn and be woken – its turn ending is its end – so for it ${T_WAKEUP} waits right inside the call and returns once the limit is back below. To give a subagent its own pause thresholds, put e.g. [CTM limits: 5h=70 7d=90] into its prompt (one of the two is enough; "off" leaves only the safety net); CTM takes the mark out and tells the subagent. Lower marks for helpers let the main agent keep going a little longer than they do.`,
 ].join('\n')
@@ -286,31 +289,52 @@ function fmtThreshold(t: Threshold): string {
   return 'tokens' in t ? fmtTokens(t.tokens) : fmtPercent(t.percent)
 }
 
-function pauseAt(kind: LimitKind): number {
+function pauseAt(kind: PauseKind): number {
   return settings?.pauseAt?.[kind] ?? configPauseAt[kind]
 }
 
 // A subagent's own threshold where it has one, else the common one.
-function pauseAtFor(kind: LimitKind, agent?: string): number {
-  return (agent ? agentPauseAt.get(agent)?.[kind] : undefined) ?? pauseAt(kind)
+function pauseAtFor(kind: PauseKind, agent?: string): number {
+  return (agent && kind !== 'model' ? agentPauseAt.get(agent)?.[kind] : undefined) ?? pauseAt(kind)
 }
 
-type PastMark = { kind: LimitKind; percent: number; mark: number; own: boolean; resetsAt: number | null }
+// Whether a limit is the weekly limit of this model's own: its kind names the model
+// ("seven_day_scoped:Fable"), and the model's id holds that name ("claude-fable-5-2").
+function isLimitOfModel(kind: string, model: string | null): boolean {
+  return kind.startsWith(SCOPED) && !!model && model.toLowerCase().includes(kind.slice(SCOPED.length).toLowerCase())
+}
+
+// The model the session runs on, for its own weekly limit; null where the host names none.
+async function sessionModel($: EngineInterface): Promise<string | null> {
+  const m = await safe(() => $.session.model())
+  return typeof m === 'string' && m ? m : null
+}
+
+// kind: the limit as the readings name it; pause: which threshold it passed.
+type PastMark = { kind: string; pause: PauseKind; percent: number; mark: number; own: boolean; resetsAt: number | null }
 
 // The limits past the pause mark for this agent: its threshold when passed, else the
-// built-in safety net. A reading from before its window's reset counts as below.
-function pastMarks(rateLimits: readonly { kind: string; percentUsed: number; resetsAt?: string }[], now: number, agent?: string): PastMark[] {
+// built-in safety net. A reading from before its window's reset counts as below. A
+// model's own weekly limit counts for the main agent only, and only the one of the model
+// the session runs on (`model`): another model's limit does not hold this session back.
+function pastMarks(
+  rateLimits: readonly { kind: string; percentUsed: number; resetsAt?: string }[],
+  now: number,
+  agent?: string,
+  model: string | null = null,
+): PastMark[] {
   const out: PastMark[] = []
   for (const r of rateLimits) {
-    const kind = r.kind
-    if (!isLimitKind(kind) || readingIsStale(r, now)) continue
-    const p = pauseAtFor(kind, agent)
+    const pause: PauseKind | null = isLimitKind(r.kind) ? r.kind : !agent && isLimitOfModel(r.kind, model) ? 'model' : null
+    if (!pause || readingIsStale(r, now)) continue
+    const p = pauseAtFor(pause, agent)
     const own = p > 0 && r.percentUsed >= p
-    if (!own && r.percentUsed < FALLBACK_PAUSE_AT[kind]) continue
+    if (!own && r.percentUsed < FALLBACK_PAUSE_AT[pause]) continue
     out.push({
-      kind,
+      kind: r.kind,
+      pause,
       percent: r.percentUsed,
-      mark: own ? p : FALLBACK_PAUSE_AT[kind],
+      mark: own ? p : FALLBACK_PAUSE_AT[pause],
       own,
       resetsAt: r.resetsAt ? Date.parse(r.resetsAt) : null,
     })
@@ -395,13 +419,14 @@ function describeSettings(): string {
   const isDefault = settings?.compactThreshold === undefined && ct === DEFAULT_COMPACT_THRESHOLD
   const compact =
     ct === 'off' ? 'off (declined)' : parsed ? `${fmtThreshold(parsed)}${isDefault ? ' (default)' : ''}` : 'not set (blocks remind you to ask)'
-  const pause = (k: LimitKind) => (pauseAt(k) > 0 ? fmtPercent(pauseAt(k)) : 'off')
+  const pause = (k: PauseKind) => (pauseAt(k) > 0 ? fmtPercent(pauseAt(k)) : 'off')
   const lines = [
     'CTM settings:',
     `- intervalMinutes: ${intervalMinutes()} (work and idle updates)`,
     `- compactThreshold: ${compact}`,
     `- fiveHourPauseAt: ${pause('five_hour')}`,
     `- sevenDayPauseAt: ${pause('seven_day')}`,
+    `- modelPauseAt: ${pause('model')} (the weekly limit of the model you run on, where the account has one)`,
     `- briefing: ${
       composed
         ? 'in the system prompt'
@@ -428,6 +453,7 @@ type SettingsChange = {
   compactThreshold?: unknown
   fiveHourPauseAt?: unknown
   sevenDayPauseAt?: unknown
+  modelPauseAt?: unknown
 }
 
 // Applies what is given (null = back to the default); returns an error or null.
@@ -455,6 +481,7 @@ async function changeSettings($: EngineInterface, change: SettingsChange): Promi
   for (const [key, kind] of [
     ['fiveHourPauseAt', 'five_hour'],
     ['sevenDayPauseAt', 'seven_day'],
+    ['modelPauseAt', 'model'],
   ] as const) {
     const v = change[key]
     if (v === null || v === 'default') delete next.pauseAt![kind]
@@ -1060,7 +1087,8 @@ async function report($: EngineInterface, reason: string, recipient = 'main', { 
       lines.push(line)
     }
     const agent = recipient === 'main' ? undefined : recipient
-    for (const p of pastMarks(rateLimits, now, agent)) {
+    const hasScoped = !agent && rateLimits.some(r => r.kind.startsWith(SCOPED))
+    for (const p of pastMarks(rateLimits, now, agent, hasScoped ? await sessionModel($) : null)) {
       notes.push(pauseNote(p, now, agent, canSwitch))
       marks.push(p.kind)
     }
@@ -1120,7 +1148,10 @@ function briefingDue(tokens: number | undefined, before: number | null | undefin
 async function newlyPastMark($: EngineInterface, recipient: string, now: number): Promise<boolean> {
   const u = await $.session.usage()
   const told = previousReport.get(recipient)?.marks ?? []
-  return pastMarks(limitsNow(u.rateLimits, now), now, recipient === 'main' ? undefined : recipient).some(p => !told.includes(p.kind))
+  const limits = limitsNow(u.rateLimits, now)
+  const agent = recipient === 'main' ? undefined : recipient
+  const model = !agent && limits.some(r => r.kind.startsWith(SCOPED)) ? await sessionModel($) : null
+  return pastMarks(limits, now, agent, model).some(p => !told.includes(p.kind))
 }
 
 // What a block says past a pause mark – a request, never a hard stop: the main agent
@@ -1129,7 +1160,7 @@ async function newlyPastMark($: EngineInterface, recipient: string, now: number)
 function pauseNote(p: PastMark, now: number, agent?: string, canSwitch = false): string {
   const name = limitName(p.kind)
   const what = p.own
-    ? `your ${agent && agentPauseAt.get(agent)?.[p.kind] !== undefined ? 'own ' : ''}pause threshold ${fmtPercent(p.mark)}`
+    ? `your ${agent && p.pause !== 'model' && agentPauseAt.get(agent)?.[p.pause] !== undefined ? 'own ' : ''}pause threshold ${fmtPercent(p.mark)}`
     : `the built-in safety threshold ${fmtPercent(p.mark)} (always active, not configurable – a fallback on top ` +
       'of any pause threshold you set)'
   const resets = p.resetsAt !== null ? ` (the window resets ${fmtAt(p.resetsAt, now)})` : ''
@@ -1143,6 +1174,20 @@ function pauseNote(p: PastMark, now: number, agent?: string, canSwitch = false):
   }
   const w = watches.get(p.kind)
   if (w) return `${name} is past ${what}; wake-up armed for below ${fmtPercent(w.below)} – stay paused until then.`
+  if (p.pause === 'model') {
+    // Only this model runs out: the work can go on with another model, or on another account.
+    const model = p.kind.slice(SCOPED.length)
+    const elsewhere = canSwitch
+      ? ` or on another of the user's accounts whose ${model} limit has room (${T_SWITCHER_ACCOUNTS} shows each account's; ${T_SWITCHER_SWITCH} switches)`
+      : ''
+    return (
+      `${name} at ${fmtPercent(p.percent)} ≥ ${what}: this is the weekly limit of the model you run on${resets} – the other ` +
+      `models have their own room. At the next clean point carry on with another model (${T_MODELS} lists them, ${T_SWITCH} ` +
+      `switches – not if the user told you to stay on this one)${elsewhere}. If neither is possible, pause: finish ` +
+      `anything that must not be left half-done, then call ${T_WAKEUP} (limit "model") and end your turn; you will be ` +
+      'woken once it is back below.'
+    )
+  }
   const instead = canSwitch
     ? ` Before that: ${T_SWITCHER_ACCOUNTS} shows whether another of the user's accounts has room – if one has and ` +
       `you may switch, switch to it (${T_SWITCHER_SWITCH}) at that clean point and carry on instead of pausing.`
@@ -1857,7 +1902,7 @@ async function restoreState($: EngineInterface): Promise<void> {
   let any = false
   if (watches.size === 0 && kept?.session === session && Array.isArray(kept.watches)) {
     for (const w of kept.watches as Partial<LimitWatch>[]) {
-      if (!w || !isLimitKind(w.kind) || typeof w.below !== 'number') continue
+      if (!w || typeof w.kind !== 'string' || !(isLimitKind(w.kind) || w.kind.startsWith(SCOPED)) || typeof w.below !== 'number') continue
       watches.set(w.kind, {
         kind: w.kind,
         below: w.below,
@@ -1886,7 +1931,7 @@ async function restoreState($: EngineInterface): Promise<void> {
 
 // A subagent's settings call: only its own pause thresholds, which apply to it alone.
 async function changeAgentLimits($: EngineInterface, agent: string, change: SettingsChange): Promise<string> {
-  const others = (['intervalMinutes', 'compactThreshold'] as const).filter(k => k in change)
+  const others = (['intervalMinutes', 'compactThreshold', 'modelPauseAt'] as const).filter(k => k in change)
   if (others.length > 0) {
     return (
       `CTM: ${others.join(', ')} ${others.length > 1 ? 'are' : 'is'} the main agent's to set; a subagent can set only ` +
@@ -1922,7 +1967,7 @@ export const register: Register = (on, options) => {
   configIntervalMinutes = clampInterval(Number(options.intervalMinutes ?? 3) || 3)
   configCompactThreshold = String(options.compactThreshold ?? DEFAULT_COMPACT_THRESHOLD).trim().toLowerCase()
   const pct = (v: unknown) => Math.min(100, Math.max(0, Number(v ?? 0) || 0))
-  configPauseAt = { five_hour: pct(options.fiveHourPauseAt), seven_day: pct(options.sevenDayPauseAt) }
+  configPauseAt = { five_hour: pct(options.fiveHourPauseAt), seven_day: pct(options.sevenDayPauseAt), model: pct(options.modelPauseAt) }
   settings = null
   lastNagAt = Number.NEGATIVE_INFINITY
   lastWatchCheckAt = 0
@@ -2059,6 +2104,8 @@ export const register: Register = (on, options) => {
         'user does not want one.\n' +
         '- fiveHourPauseAt / sevenDayPauseAt (percent, "off"): from this usage on, the blocks ask you to pause ' +
         `and wait for the limit with ${T_WAKEUP}.\n` +
+        '- modelPauseAt (percent, "off"): the same for the weekly limit of the model you run on (e.g. the "7-day Fable ' +
+        'limit"), where the account has one – past it the blocks ask you to carry on with another model or account, or to pause.\n' +
         'A subagent can set only its own fiveHourPauseAt / sevenDayPauseAt: they apply to it alone.',
       inputSchema: {
         type: 'object',
@@ -2067,6 +2114,7 @@ export const register: Register = (on, options) => {
           compactThreshold: { type: ['string', 'number', 'null'], description: '"300k", 300000, "30%", "off" or null.' },
           fiveHourPauseAt: { type: ['number', 'string', 'null'], description: 'Percent 1–100, "off" or null.' },
           sevenDayPauseAt: { type: ['number', 'string', 'null'], description: 'Percent 1–100, "off" or null.' },
+          modelPauseAt: { type: ['number', 'string', 'null'], description: 'Percent 1–100, "off" or null.' },
         },
         additionalProperties: false,
       },
@@ -2084,14 +2132,18 @@ export const register: Register = (on, options) => {
       inputSchema: {
         type: 'object',
         properties: {
-          limit: { type: 'string', enum: ['five_hour', 'seven_day'] },
+          limit: {
+            type: 'string',
+            enum: ['five_hour', 'seven_day', 'model'],
+            description: '"model": the weekly limit of the model you run on (e.g. the "7-day Fable limit"); main agent only.',
+          },
           belowPercent: {
             type: 'number',
             minimum: 1,
             maximum: 100,
             description:
               'Wake when usage is below this. Default: the pause threshold of that limit, else the built-in ' +
-              'safety threshold (5-hour 95%, 7-day 97%).',
+              'safety threshold (5-hour 95%, 7-day 97%, model 97%).',
           },
           note: { type: 'string', description: 'Optional: what to continue with, sent back with the wake-up.' },
           cancel: { type: 'boolean' },
@@ -2279,12 +2331,13 @@ export const register: Register = (on, options) => {
       compact: 'compactThreshold',
       pause5h: 'fiveHourPauseAt',
       pause7d: 'sevenDayPauseAt',
+      pausemodel: 'modelPauseAt',
     }[what]
     if (what && (!key || raw === '')) {
       return {
         text:
           'Usage: /ctm · /ctm interval 5 · /ctm compact 300k|30%|off|default · /ctm pause5h 80|off|default · ' +
-          '/ctm pause7d 90|off|default',
+          '/ctm pause7d 90|off|default · /ctm pausemodel 90|off|default',
       }
     }
     if (key) {
@@ -2451,7 +2504,7 @@ export const register: Register = (on, options) => {
   on('tool.call', { tool: T_SETTINGS }, async ($, e) => {
     const input = e as unknown as SettingsChange
     const change: SettingsChange = {}
-    for (const k of ['intervalMinutes', 'compactThreshold', 'fiveHourPauseAt', 'sevenDayPauseAt'] as const) {
+    for (const k of ['intervalMinutes', 'compactThreshold', 'fiveHourPauseAt', 'sevenDayPauseAt', 'modelPauseAt'] as const) {
       if (k in input) change[k] = input[k]
     }
     await refreshForBlock($)
@@ -2470,26 +2523,37 @@ export const register: Register = (on, options) => {
     await ensureRunning($)
     const agent = e.agentId
     const input = e as unknown as { limit?: unknown; belowPercent?: unknown; note?: unknown; cancel?: unknown }
-    const kind = input.limit
-    if (!isLimitKind(kind)) return { deny: 'CTM: "limit" must be "five_hour" or "seven_day".' }
+    const pause = input.limit
+    if (!isLimitKind(pause) && pause !== 'model') return { deny: 'CTM: "limit" must be "five_hour", "seven_day" or "model".' }
+    if (pause === 'model' && agent) {
+      return { result: 'CTM: only the main agent can wait for the weekly limit of the model it runs on. End your work with a short report of where you stopped.' }
+    }
     if (input.cancel === true) {
       if (agent) return { result: 'CTM: a subagent has no wake-up to remove – its wait ends with the call.' }
-      const had = watches.delete(kind)
-      if (had) await saveWatches($)
-      return { result: `CTM: ${had ? 'wake-up removed' : 'no wake-up was armed'} for the ${limitName(kind)}.` }
+      const gone = [...watches.keys()].filter(k => (pause === 'model' ? k.startsWith(SCOPED) : k === pause))
+      for (const k of gone) watches.delete(k)
+      if (gone.length > 0) await saveWatches($)
+      return { result: `CTM: ${gone.length > 0 ? 'wake-up removed' : 'no wake-up was armed'} for the ${pause === 'model' ? "model's own limit" : limitName(pause)}.` }
     }
     await ensureSettings($)
     const below =
       typeof input.belowPercent === 'number'
         ? input.belowPercent
-        : pauseAtFor(kind, agent) > 0
-          ? pauseAtFor(kind, agent)
-          : FALLBACK_PAUSE_AT[kind]
+        : pauseAtFor(pause, agent) > 0
+          ? pauseAtFor(pause, agent)
+          : FALLBACK_PAUSE_AT[pause]
     if (!(below > 0 && below <= 100)) return { deny: 'CTM: belowPercent must be from 1 to 100.' }
     await refreshForBlock($)
     const now = await $.clock.now()
     const u = await $.session.usage({ breakdown: 'summary' })
-    const r = limitsNow(u.rateLimits, now).find(x => x.kind === kind)
+    const readings = limitsNow(u.rateLimits, now)
+    // "model": the limit the readings name for the model the session runs on.
+    const model = pause === 'model' ? await sessionModel($) : null
+    const kind = pause === 'model' ? readings.find(x => isLimitOfModel(x.kind, model))?.kind : pause
+    if (!kind) {
+      return { deny: `CTM: the readings name no weekly limit of its own for the model you run on (${model ?? 'unknown'}) – it counts toward the 7-day limit only.` }
+    }
+    const r = readings.find(x => x.kind === kind)
     const watch: LimitWatch = {
       kind,
       below,

@@ -1,6 +1,6 @@
 {
   "name": "ctm",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "description": "Context and Token Manager: keeps the model informed about its context window and the 5-hour / 7-day rate limits (and a model's own weekly limit, e.g. Fable's), each with its change since the last report, and lets it compact or clear itself, switch its own model, change its own effort turn Ultracode on or off or turn Remote Control on or off – always with a resume prompt.",
   "author": {
     "name": "AlexCherrypi"
@@ -29,6 +29,12 @@
       "type": "number",
       "title": "Pause at 7-day limit (%)",
       "description": "From this usage of the 7-day limit on, CTM asks the model to pause and wake itself once it is back below. 0 = off.",
+      "default": 0
+    },
+    "modelPauseAt": {
+      "type": "number",
+      "title": "Pause at the model's own weekly limit (%)",
+      "description": "From this usage of the weekly limit of the model the session runs on (e.g. Fable's, where the account has one), CTM asks the model to carry on with another model or account, or to pause. 0 = off (the built-in 97% stays).",
       "default": 0
     },
     "resetCooldownMinutes": {

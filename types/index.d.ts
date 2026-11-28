@@ -3,7 +3,9 @@ export type LimitKind = 'five_hour' | 'seven_day'
 // An armed limit wake-up. resetsAt: the window's last known reset (ms) – the host can
 // drop a limit from its readings once that window has ended, and no new reading comes
 // while the model pauses.
-export type LimitWatch = { kind: LimitKind; below: number; note: string; resetsAt: number | null }
+// kind: a LimitKind, or a model's own weekly limit as the readings name it
+// ("seven_day_scoped:Fable").
+export type LimitWatch = { kind: string; below: number; note: string; resetsAt: number | null }
 
 // Idle updates while they are on; until: when they turn themselves off (ms), or null.
 export type IdleWatch = { until: number | null }

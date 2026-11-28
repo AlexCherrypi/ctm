@@ -1982,6 +1982,7 @@ describe('server readings', () => {
     expect(told).toContain('This session now runs on claude-opus-5-5 instead of claude-fable-5-2.')
     expect(told).toContain('call mcp__ctm__limit_wakeup with limit "model" and end your turn')
     expect(told).toContain('Model fallback: on claude-opus-5-5 instead of claude-fable-5-2 since')
+    expect(told).toContain('mark every decision you take and every change you make with "[fallback: claude-opus-5-5]"')
     expect(told).not.toContain('⚑') // on Opus the Fable limit holds nothing back
     expect(told).not.toContain('Your last request did not go through')
     // Another turn end on the fallback while the limit is still full: nothing more.
@@ -2015,6 +2016,9 @@ describe('server readings', () => {
     expect(seen.prompts).toHaveLength(2)
     expect(seen.prompts[1]).toMatch(/Limit wake-up: the 7-day Fable limit is below 97% again/)
     expect(seen.prompts[1]).toContain('CTM switched this session back from claude-opus-5-5 to claude-fable-5-2.')
+    expect(seen.prompts[1]).toContain(
+      'If work was done on claude-opus-5-5 since the automatic fallback at 09:00, check it briefly before you go on: the decisions and changes it marked with "[fallback: claude-opus-5-5]"',
+    )
     expect(seen.prompts[1]).toContain('Go on with the refactoring.')
     expect(seen.prompts[1]).not.toContain('Model fallback: on')
   })

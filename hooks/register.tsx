@@ -186,6 +186,7 @@ let account: string | null | undefined // the signed-in account (oauthAccount.ac
 let accountSwitchedAt = Number.NEGATIVE_INFINITY
 let interactive = false // a person is at the prompt (session.start says)
 let configPath: string | null | undefined // the engine's global config; undefined = not looked for yet
+let ownSwitch: string | null = null // the model CTM's own /model asks for, while that command runs
 let stepsOut = new Map<object, number>() // the model requests out now, each with when it went out
 let oldStepBackAt = Number.NEGATIVE_INFINITY // when the last one sent before the account switch came back
 let switcher: { at: number; present: boolean } | null = null // whether the account switcher's tools are there
@@ -725,6 +726,64 @@ async function readConfig($: EngineInterface): Promise<Record<string, any> | nul
   } catch {
     return null
   }
+}
+
+// The person's own settings file (the source `user`): <$CLAUDE_CONFIG_DIR or ~/.claude>/settings.json.
+async function userSettingsFile($: EngineInterface): Promise<string | null> {
+  const home = await safe(() => $.env.get('HOME'))
+  const profile = await safe(() => $.env.get('USERPROFILE'))
+  const isWindows = (await safe(() => $.env.get('OS'))) === 'Windows_NT'
+  const homeDir = (isWindows ? profile || home : home || profile)?.replace(/[\\/]+$/, '')
+  const configDir = (await safe(() => $.env.get('CLAUDE_CONFIG_DIR')))?.replace(/[\\/]+$/, '')
+  const dir = configDir || (homeDir ? `${homeDir}/.claude` : null)
+  return dir ? `${dir}/settings.json` : null
+}
+
+async function readJsonObject($: EngineInterface, path: string): Promise<Record<string, unknown> | null> {
+  const text = await safe(() => $.fs.read(path))
+  try {
+    const value = typeof text === 'string' ? JSON.parse(text) : null
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null
+  } catch {
+    return null
+  }
+}
+
+// Runs one of the engine's commands that CTM means for this session only and puts back
+// what it saved in the person's settings file as their default for new sessions: in an
+// interactive session `/model <name>` answers "Set model to … and saved as your default
+// for new sessions" and writes `model` there, `/effort` can save the level. Only the keys
+// named, only where the command changed them; a file CTM cannot read or parse stays as it is.
+async function keepUserDefaults<T>(
+  $: EngineInterface,
+  keys: readonly string[],
+  run: () => Promise<T>,
+): Promise<{ result: T; restored: { key: string; was: unknown }[] }> {
+  const path = await userSettingsFile($)
+  const before = path ? await readJsonObject($, path) : null
+  const result = await run()
+  if (!path || !before) return { result, restored: [] }
+  const after = await readJsonObject($, path)
+  if (!after) return { result, restored: [] }
+  const changed = keys.filter(key => JSON.stringify(after[key]) !== JSON.stringify(before[key]))
+  if (changed.length === 0) return { result, restored: [] }
+  const kept: Record<string, unknown> = { ...after }
+  for (const key of changed) {
+    if (key in before) kept[key] = before[key]
+    else delete kept[key]
+  }
+  try {
+    await $.fs.write(path, `${JSON.stringify(kept, null, 2)}\n`)
+  } catch {
+    return { result, restored: [] }
+  }
+  return { result, restored: changed.map(key => ({ key, was: before[key] })) }
+}
+
+function keptDefaultsNote(restored: { key: string; was: unknown }[]): string {
+  if (restored.length === 0) return ''
+  const list = restored.map(r => (r.was === undefined ? `${r.key}: none, removed again` : `${r.key}: ${JSON.stringify(r.was)}`)).join(', ')
+  return ` The engine also saved it as the default for new sessions; CTM put the previous default back (${list}).`
 }
 
 // The signed-in account, as ~/.claude.json names it; null where it cannot be read
@@ -1361,23 +1420,33 @@ async function checkModel($: EngineInterface, model: string, options: string[]):
   }
 }
 
-// Switches through /model <name> – for this session only, never in the settings – and
-// checks the outcome: the command answers "Set model to …" on success, and a name it
-// does not know or a policy refusal leaves the model as it was.
+// Switches through /model <name> – for this session only – and checks the outcome: the
+// command answers "Set model to …" on success, and a name it does not know or a policy
+// refusal leaves the model as it was. While it runs, the classic.PreModelSwitch hook
+// confirms this switch, so the engine's "Switch model?" question (a warm prompt cache)
+// does not wait for a person; where the engine saves the model as the default for new
+// sessions, keepUserDefaults puts the person's own default back.
 async function switchModel($: EngineInterface, model: string): Promise<{ ok: boolean; note: string }> {
   const before = (await safe(() => $.session.model())) ?? null
-  let text = ''
-  try {
-    const r = await $.command.run({ command: 'model', args: model })
-    refusedBy(r)
-    text = (r.text ?? '').trim()
-  } catch (err) {
-    text = errorText(err)
-  }
+  const { result: text, restored } = await keepUserDefaults($, ['model'], async () => {
+    ownSwitch = model
+    try {
+      const r = await $.command.run({ command: 'model', args: model })
+      refusedBy(r)
+      return (r.text ?? '').trim()
+    } catch (err) {
+      return errorText(err)
+    } finally {
+      ownSwitch = null
+    }
+  })
   const after = (await safe(() => $.session.model())) ?? null
   const ok = /^set model to\b/i.test(text) || (before !== null && after !== null && after !== before)
   if (ok) {
-    return { ok, note: `[CTM] Your model was switched as you scheduled: now ${after ?? model}${before && before !== after ? ` (was ${before})` : ''}.` }
+    return {
+      ok,
+      note: `[CTM] Your model was switched as you scheduled: now ${after ?? model}${before && before !== after ? ` (was ${before})` : ''}.${keptDefaultsNote(restored)}`,
+    }
   }
   return {
     ok,
@@ -1392,14 +1461,15 @@ async function switchModel($: EngineInterface, model: string): Promise<{ ok: boo
 // answer: "Set effort level to …" / "Effort level set to …" on success.
 async function setEffort($: EngineInterface, level: string): Promise<{ ok: boolean; note: string; ultracodeOff?: boolean }> {
   const before = await currentEffort($)
-  let text = ''
-  try {
-    const r = await $.command.run({ command: 'effort', args: level })
-    refusedBy(r)
-    text = (r.text ?? '').trim()
-  } catch (err) {
-    text = errorText(err)
-  }
+  const { result: text, restored } = await keepUserDefaults($, ['effortLevel', 'modelSettings'], async () => {
+    try {
+      const r = await $.command.run({ command: 'effort', args: level })
+      refusedBy(r)
+      return (r.text ?? '').trim()
+    } catch (err) {
+      return errorText(err)
+    }
+  })
   if (/^(set effort level to|effort level set to)\b/i.test(text)) {
     if (level !== 'auto') lastEffort = level
     else lastEffort = null
@@ -1408,7 +1478,7 @@ async function setEffort($: EngineInterface, level: string): Promise<{ ok: boole
     if (offToo) lastUltracode = false
     return {
       ok: true,
-      note: `[CTM] Your effort was set as you scheduled: now ${level}${before && before !== level ? ` (was ${before})` : ''}.`,
+      note: `[CTM] Your effort was set as you scheduled: now ${level}${before && before !== level ? ` (was ${before})` : ''}.${keptDefaultsNote(restored)}`,
       ultracodeOff: offToo,
     }
   }
@@ -2323,6 +2393,7 @@ export const register: Register = (on, options) => {
   accountSwitchedAt = Number.NEGATIVE_INFINITY
   interactive = false
   configPath = undefined
+  ownSwitch = null
   stepsOut = new Map()
   oldStepBackAt = Number.NEGATIVE_INFINITY
   switcher = null
@@ -2651,6 +2722,18 @@ export const register: Register = (on, options) => {
     await ensureRunning($)
     await checkAccount($)
     return next(e)
+  })
+
+  // The model switch the model scheduled itself (switch_model) is its own decision:
+  // confirmed here, so the engine does not stop at "Switch model? … the full history gets
+  // re-read" with nobody there to answer. Only CTM's own /model while it runs; a settings
+  // hook beneath that blocks or asks keeps its say.
+  on('classic.PreModelSwitch', async ($, e, next) => {
+    const asked = ownSwitch
+    if (asked === null || e.source !== 'command' || (e.requested_model ?? '').toLowerCase() !== asked.toLowerCase()) return next(e)
+    const r = await next(e)
+    if (r.block !== undefined || r.permissionDecision === 'deny' || r.permissionDecision === 'ask') return r
+    return { ...r, permissionDecision: 'allow', permissionDecisionReason: 'CTM: the model scheduled this switch itself (switch_model)' }
   })
 
   // /ctm – the person's own way to see and change the settings.

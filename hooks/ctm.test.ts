@@ -71,6 +71,11 @@ type WorldOpts = {
   noCommandList?: boolean // $.command.list refused
   // As in a remote session: an effort change turns Ultracode off, and says so.
   effortTurnsUltracodeOff?: boolean
+  // As an interactive session's /model does: it saves the model in this settings file
+  // (the person's ~/.claude/settings.json, by path) as the default for new sessions.
+  savesDefaultIn?: { path: string; files: Record<string, string> }
+  // Runs while /model runs, before it answers: where the engine raises PreModelSwitch.
+  duringModel?: () => Promise<void>
 }
 
 function world(on: On, initial: Usage = USAGE, opts: WorldOpts = {}) {
@@ -146,7 +151,7 @@ function world(on: On, initial: Usage = USAGE, opts: WorldOpts = {}) {
     seen.compacts.push(e.instructions)
     return { messages: [{ role: 'user', text: 'summary', toolUses: [] }] } as never
   })
-  on('command.run', (_$, e) => {
+  on('command.run', async (_$, e) => {
     seen.commands.push(e.args ? `${e.command} ${e.args}` : e.command)
     if (e.command === 'effort') {
       const uc = /^ultracode (on|off)$/.exec(e.args)
@@ -168,7 +173,14 @@ function world(on: On, initial: Usage = USAGE, opts: WorldOpts = {}) {
       if (opts.refuseModel) return { text: opts.refuseModel }
       const id = MODEL_IDS[e.args]
       if (!id) return { text: `Model '${e.args}' not found` }
+      await opts.duringModel?.()
       model.current = id
+      const saves = opts.savesDefaultIn
+      if (saves) {
+        const settings = JSON.parse(saves.files[saves.path] ?? '{}')
+        saves.files[saves.path] = `${JSON.stringify({ ...settings, model: e.args }, null, 2)}\n`
+        return { text: `Set model to \`${id}\` and saved as your default for new sessions` }
+      }
       return { text: `Set model to \`${id}\` for this session only` }
     }
     return { text: '' }
@@ -1088,6 +1100,80 @@ describe('switch_model', () => {
     await $.turn.complete(turn)
     await clock.advance(2_000)
     expect(seen.model.current).toBe('claude-haiku-5-5')
+  })
+
+  test('confirms its own switch at PreModelSwitch, so the engine does not wait for a person', async ($, on) => {
+    const pre = (requested: string) =>
+      $.classic.PreModelSwitch({
+        from_model: 'claude-opus-5-5',
+        to_model: 'claude-haiku-5-5',
+        requested_model: requested,
+        source: 'command',
+        context_tokens: 120_000,
+        prompt_cache_warm: true,
+        cache_ttl: '1h',
+        estimated_cache_write_usd: 0.3,
+        pricing: 'catalog',
+      })
+    const during: { permissionDecision?: string }[] = []
+    const seen = world(on, USAGE, { duringModel: async () => void during.push(await pre('haiku')) })
+    on('classic.PreModelSwitch', () => ({}) as never) // no settings hook beneath
+    const clock = mock.clock(on, { now: 1_000_000 })
+    on('turn.complete', () => ({ text: '' }) as never)
+
+    expect((await pre('haiku')).permissionDecision).toBeUndefined() // the person's own switch: the engine asks as always
+    await $.tool.call(sw({ model: 'haiku' }))
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.commands).toEqual(['model haiku'])
+    expect(during.map(r => r.permissionDecision)).toEqual(['allow'])
+    expect((await pre('haiku')).permissionDecision).toBeUndefined() // over once CTM's switch ran
+  })
+
+  test('puts the person’s default back where /model saved the switch for new sessions', async ($, on) => {
+    const path = '/home/u/.claude/settings.json'
+    const files: Record<string, string> = { [path]: `${JSON.stringify({ theme: 'dark', model: 'fable', effortLevel: 'high' }, null, 2)}\n` }
+    const seen = world(on, USAGE, { savesDefaultIn: { path, files } })
+    on('env.get', (_$, e) => ({ value: (e as unknown as { name: string }).name === 'HOME' ? '/home/u' : undefined }) as never)
+    on('fs.read', (_$, e) => {
+      const text = files[(e as unknown as { path: string }).path]
+      if (text === undefined) throw new Error('ENOENT')
+      return { value: text } as never
+    })
+    on('fs.write', (_$, e) => {
+      files[e.path] = e.text
+      return { value: undefined } as never
+    })
+    const clock = mock.clock(on, { now: 1_000_000 })
+    on('turn.complete', () => ({ text: '' }) as never)
+
+    await $.tool.call(sw({ model: 'haiku' }))
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.model.current).toBe('claude-haiku-5-5') // the session runs on the new model
+    expect(files[path]).toBe(`${JSON.stringify({ theme: 'dark', model: 'fable', effortLevel: 'high' }, null, 2)}\n`)
+    expect(seen.prompts[0]).toContain('[CTM] Your model was switched as you scheduled: now claude-haiku-5-5 (was claude-opus-5-5).')
+    expect(seen.prompts[0]).toContain('CTM put the previous default back (model: "fable")')
+  })
+
+  test('where the settings named no model, the one /model saved goes again', async ($, on) => {
+    const path = '/home/u/.claude/settings.json'
+    const files: Record<string, string> = { [path]: '{\n  "theme": "dark"\n}\n' }
+    const seen = world(on, USAGE, { savesDefaultIn: { path, files } })
+    on('env.get', (_$, e) => ({ value: (e as unknown as { name: string }).name === 'HOME' ? '/home/u' : undefined }) as never)
+    on('fs.read', (_$, e) => ({ value: files[(e as unknown as { path: string }).path] ?? '' }) as never)
+    on('fs.write', (_$, e) => {
+      files[e.path] = e.text
+      return { value: undefined } as never
+    })
+    const clock = mock.clock(on, { now: 1_000_000 })
+    on('turn.complete', () => ({ text: '' }) as never)
+
+    await $.tool.call(sw({ model: 'haiku' }))
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(JSON.parse(files[path] ?? '')).toEqual({ theme: 'dark' })
+    expect(seen.prompts[0]).toContain('(model: none, removed again)')
   })
 
   test('compacts first, then switches, then resumes once', async ($, on) => {

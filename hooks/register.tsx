@@ -1200,7 +1200,8 @@ async function report($: EngineInterface, reason: string, recipient = 'main', { 
   if (recipient === 'main' && fallback) {
     lines.push(
       `Model fallback: on ${fallback.to} instead of ${fallback.from} since ${fmtAt(fallback.at, now)} – CTM switches ` +
-        `back once the ${limitName(fallback.kind)} is below ${fmtPercent(fallback.mark)} again.`,
+        `back once the ${limitName(fallback.kind)} is below ${fmtPercent(fallback.mark)} again. Mark your decisions and ` +
+        `changes with "${fallbackTag(fallback.to)}" meanwhile.`,
     )
   }
   if (recipient === 'main' && fallbackNote) {
@@ -1959,6 +1960,11 @@ function fallbackModelSetting(): string {
   return settings?.fallbackModel ?? configFallbackModel
 }
 
+// What the fallback model marks its decisions and changes with, for the old model to check.
+function fallbackTag(model: string): string {
+  return `[fallback: ${model}]`
+}
+
 // The model a session on `model` falls back to past that model's own weekly limit; null
 // where the fallback is off, would be the same model, or failed a short while ago. A
 // session on a 1M-context variant keeps that variant.
@@ -1994,10 +2000,16 @@ async function switchBack($: EngineInterface, why: string): Promise<string> {
   if (!f) return ''
   const sw = await switchModel($, f.from)
   const now = await sessionModel($)
+  const at = await $.clock.now()
   await setFallback($, null)
   if (sw.ok) {
     toast($, `CTM: back on ${now ?? f.from} – the ${limitName(f.kind)} has room again`)
-    return `[CTM] The ${limitName(f.kind)} has room again (${why}): CTM switched this session back from ${f.to} to ${now ?? f.from}.`
+    return (
+      `[CTM] The ${limitName(f.kind)} has room again (${why}): CTM switched this session back from ${f.to} to ` +
+      `${now ?? f.from}. If work was done on ${f.to} since the automatic fallback ${fmtAt(f.at, at)}, check it briefly ` +
+      `before you go on: the decisions and changes it marked with "${fallbackTag(f.to)}" (in the status or notes file, ` +
+      'in its answers) and what it changed (e.g. git log and diff since then). Put right what is wrong, then carry on.'
+    )
   }
   toast($, `CTM: the switch back to ${f.from} failed`)
   return (
@@ -2037,6 +2049,9 @@ async function fallbackMessage(
           : []),
         `If you carry on, CTM switches back to ${from} by itself once the limit has room again. If the user told you to ` +
           `stay on ${from}, tell them and wait as above.`,
+        `While you run on ${to}, mark every decision you take and every change you make with "${fallbackTag(to)}" – in ` +
+          `the task's status or notes file where it has one, else in your answers – so ${from} can check them when it ` +
+          'takes over again.',
       ]
     : [
         `${head} CTM tried to switch this session to ${target}, but that failed – you are still on ${from}.` +

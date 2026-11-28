@@ -227,10 +227,13 @@ settings, or arms or fires a limit wake-up.
   Opus can do it, and it carries on, or the work is so hard it would rather leave it to Fable.
   Then it finishes what must not be left half-done, arms `mcp__ctm__limit_wakeup` with
   `limit: "model"` (on the fallback that waits for the limit of the model it fell back from)
-  and ends its turn. When that wake-up fires, CTM switches back to Fable first, then wakes it. If
+  and ends its turn. While it runs on Opus it marks every decision and change with
+  `[fallback: claude-opus-5-5]` (in the task's status or notes file, else in its answers). When that
+  wake-up fires, CTM switches back to Fable first, then wakes it – and Fable first checks what was
+  done on Opus since the fallback (the marked decisions, e.g. git log and diff since then). If
   it carries on, CTM switches back by itself once the limit has room again: at the end of a turn,
   or, while the session is idle, once the limit's window has reset. No turn starts for it; the
-  next block says so. A turn the API ended (the limit ran out mid-turn) gets a fresh server
+  next block says so, with the same check for Fable. A turn the API ended (the limit ran out mid-turn) gets a fresh server
   reading first. A model switched by hand ends the fallback: CTM leaves that choice alone. If the
   switch fails, the model gets the old request (another model, another account or pause), and
   CTM tries again after 30 minutes at the earliest.

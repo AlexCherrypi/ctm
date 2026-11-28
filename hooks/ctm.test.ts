@@ -505,7 +505,7 @@ describe('deltas', () => {
     expect(await status($)).toContain('(in 4 h 13 min)')
   })
 
-  test('names a window reset instead of subtracting across it', async ($, on) => {
+  test('names a window reset instead of subtracting across it', { options: { timeZone: 'UTC' } }, async ($, on) => {
     const seen = world(on)
     const clock = mock.clock(on, { now: Date.parse('2026-10-08T16:30:00.000Z') })
     await status($)
@@ -800,7 +800,7 @@ describe('limit pause and wake-up', () => {
     expect(await status($)).toMatch(/5-hour limit at 85% ≥ your pause threshold 80%: please pause.*mcp__ctm__limit_wakeup/)
   })
 
-  test('wakes the model once the window has reset', async ($, on) => {
+  test('wakes the model once the window has reset', { options: { timeZone: 'UTC' } }, async ($, on) => {
     const seen = world(on, HIGH)
     mock.store(on, { settings: { compactThreshold: 'off', pauseAt: { five_hour: 80 } } })
     const clock = mock.clock(on, { now: Date.parse('2026-10-08T09:00:00.000Z') })
@@ -819,7 +819,7 @@ describe('limit pause and wake-up', () => {
     expect(seen.prompts).toHaveLength(1)
   })
 
-  test('wakes the model when the limit vanishes from the readings after its window reset', async ($, on) => {
+  test('wakes the model when the limit vanishes from the readings after its window reset', { options: { timeZone: 'UTC' } }, async ($, on) => {
     const seen = world(on, HIGH)
     mock.store(on, { settings: { compactThreshold: 'off', pauseAt: { five_hour: 50 } } })
     const clock = mock.clock(on, { now: Date.parse('2026-10-08T09:00:00.000Z') })
@@ -1560,7 +1560,7 @@ describe('subagents and soft pauses', () => {
     expect((await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'sub-1' } as never)).result).toBe('ran')
   })
 
-  test('a subagent is told to wait inside limit_wakeup, not to end its turn', async ($, on) => {
+  test('a subagent is told to wait inside limit_wakeup, not to end its turn', { options: { timeZone: 'UTC' } }, async ($, on) => {
     world(on, HIGH)
     mock.store(on, { settings: { compactThreshold: 'off', pauseAt: { five_hour: 80 } } })
     mock.clock(on, { now: NINE })
@@ -1725,7 +1725,7 @@ describe('server readings', () => {
     expect(r).toContain('5-hour limit: 85% used') // the session's own, as the fallback
   })
 
-  test('the newest reading counts: each response\'s while the model works, the server\'s when none is newer', async ($, on) => {
+  test('the newest reading counts: each response\'s while the model works, the server\'s when none is newer', { options: { timeZone: 'UTC' } }, async ($, on) => {
     const seen = world(on) // the session's own reading: 23.5%
     on('turn.step', async function* (_$, e) {
       return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [] } as never
@@ -2039,7 +2039,7 @@ describe('wake-ups that must not get lost', () => {
     void clock
   })
 
-  test('a fresh copy of the module takes the wake-ups the previous one kept', async ($, on) => {
+  test('a fresh copy of the module takes the wake-ups the previous one kept', { options: { timeZone: 'UTC' } }, async ($, on) => {
     const seen = world(on, HIGH)
     mock.store(on, { settings: { compactThreshold: 'off' } })
     const clock = mock.clock(on, { now: NINE })
@@ -2074,7 +2074,7 @@ describe('wake-ups that must not get lost', () => {
     expect(seen.prompts[0]).toMatch(/its window reset at 11:00/)
   })
 
-  test('a wake-up the engine does not take is kept and sent again', async ($, on) => {
+  test('a wake-up the engine does not take is kept and sent again', { options: { timeZone: 'UTC' } }, async ($, on) => {
     const seen = world(on, HIGH)
     mock.store(on, { settings: { compactThreshold: 'off', pauseAt: { five_hour: 80 } } })
     const clock = mock.clock(on, { now: NINE })

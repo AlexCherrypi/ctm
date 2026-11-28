@@ -1,5 +1,6 @@
+import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
-import type { IdleWatch, KeptBriefing, KeptIdleUpdates, KeptWakeups, LimitKind, LimitWatch } from '../types'
+import type { IdleWatch, KeptBriefing, KeptIdleUpdates, KeptWakeups, LimitKind, LimitWatch, PaneBar, PaneSetting, PaneSettingKey, PaneView } from '../types'
 
 // CTM – Context and Token Manager
 //
@@ -1846,6 +1847,8 @@ async function tick($: EngineInterface): Promise<void> {
     await refreshWhileWaited($)
     await watchTick($)
     await idleTick($)
+    // The pane's figures move with the readings and the clock.
+    if (paneOpened) await refreshPane($)
   } catch {
     // the next tick tries again
   } finally {
@@ -1966,6 +1969,326 @@ async function changeAgentLimits($: EngineInterface, agent: string, change: Sett
   ].join('\n')
 }
 
+// ---------------------------------------------------------------- The /ctm pane
+
+// One page: the context and every limit as a bar with its mark, then the settings, each a
+// field (Enter saves) with − and + beside it; mobile draws no fields, so − and + are its way.
+const PANE = 'ctm'
+const PANE_COLUMNS = 80
+const PANE_MAX_ROWS = 34
+const PANE_KEYS: Record<PaneSettingKey, keyof SettingsChange> = {
+  interval: 'intervalMinutes',
+  compact: 'compactThreshold',
+  pause5h: 'fiveHourPauseAt',
+  pause7d: 'sevenDayPauseAt',
+  pausemodel: 'modelPauseAt',
+}
+const PANE_PAUSE = { pause5h: 'five_hour', pause7d: 'seven_day', pausemodel: 'model' } as const
+const COMPACT_STEP = 50_000
+// − below this turns a pause threshold off; + from off starts here.
+const PAUSE_LOWEST = 50
+const PAUSE_FIRST = 90
+
+type Lang = 'en' | 'de'
+const EN = {
+  title: 'CTM – context and limits',
+  opened: 'CTM pane opened: the figures with their marks, and the settings to change. /ctm show prints the settings as text.',
+  asOf: (at: string) => `Figures as of ${at}`,
+  context: 'Context',
+  contextDetail: (used: string, window: string) => `${used} of ${window} tokens`,
+  compactAt: (t: string) => `compact reminder from ${t}`,
+  compactOff: 'no compact reminder',
+  autoAt: (t: string) => `auto-compact at ${t}`,
+  fiveHour: '5-hour',
+  sevenDay: '7-day',
+  modelLimit: (m: string) => `${m} (7-day)`,
+  resets: (at: string, inn: string) => `resets ${at} (in ${inn})`,
+  resetSince: (at: string) => `window reset ${at} – the figure is from before`,
+  asOfShort: (at: string) => `as of ${at}`,
+  pauseFrom: (p: string) => `pause from ${p}`,
+  safety: (p: string) => `safety net ${p}`,
+  otherModel: "another model's limit – it does not hold this session back",
+  noLimits: 'Limits: no reading yet (right after an account switch, or not signed in with a subscription).',
+  settings: 'Settings',
+  settingsHint: 'Enter saves · "default" goes back to the default · "off" turns it off · − and + step it',
+  settingsHintMobile: 'Step a value with − and +, or type e.g. /ctm pause5h 90 · /ctm compact 300k · /ctm interval 5.',
+  interval: 'Update interval',
+  compact: 'Compact threshold',
+  pause5h: 'Pause at 5-hour',
+  pause7d: 'Pause at 7-day',
+  pausemodel: 'Pause at model limit',
+  minutes: (n: number) => `${n} min`,
+  unitMinutes: 'min',
+  defaultMark: '(default)',
+  isDefault: (s: string) => `${s} (default)`,
+  off: 'off',
+  offSafety: (p: string) => `off (safety net ${p})`,
+  notSet: 'not set',
+  save: 'save',
+  readAnew: 'Read the limits anew',
+  reading: 'Reading the limits from the server …',
+  read: 'Limits read anew.',
+  saved: (what: string) => `Saved: ${what}.`,
+  notSaved: (err: string) => `Not saved: ${err}`,
+  unchanged: (what: string) => `Unchanged: ${what}.`,
+}
+const DE: typeof EN = {
+  title: 'CTM – Kontext und Limits',
+  opened: 'CTM-Pane geöffnet: die Werte mit ihren Marken und die Einstellungen zum Ändern. /ctm show gibt die Einstellungen als Text aus.',
+  asOf: at => `Stand ${at}`,
+  context: 'Kontext',
+  contextDetail: (used, window) => `${used} von ${window} Tokens`,
+  compactAt: t => `Compact-Erinnerung ab ${t}`,
+  compactOff: 'keine Compact-Erinnerung',
+  autoAt: t => `Auto-Compact bei ${t}`,
+  fiveHour: '5 Stunden',
+  sevenDay: '7 Tage',
+  modelLimit: m => `${m} (7 Tage)`,
+  resets: (at, inn) => `Reset ${at} (in ${inn})`,
+  resetSince: at => `Fenster ${at} zurückgesetzt – der Wert ist von vorher`,
+  asOfShort: at => `Stand ${at}`,
+  pauseFrom: p => `Pause ab ${p}`,
+  safety: p => `Notbremse ${p}`,
+  otherModel: 'Limit eines anderen Modells – hält diese Sitzung nicht an',
+  noLimits: 'Limits: noch kein Wert (gleich nach einem Kontowechsel, oder ohne Abo angemeldet).',
+  settings: 'Einstellungen',
+  settingsHint: 'Enter speichert · „default“ = zurück zum Standard · „aus“ schaltet ab · − und + ändern in Schritten',
+  settingsHintMobile: 'Werte mit − und + ändern, oder z. B. /ctm pause5h 90 · /ctm compact 300k · /ctm interval 5 tippen.',
+  interval: 'Intervall der Updates',
+  compact: 'Compact-Schwelle',
+  pause5h: 'Pause bei 5 Stunden',
+  pause7d: 'Pause bei 7 Tagen',
+  pausemodel: 'Pause bei Modell-Limit',
+  minutes: n => `${n} Min.`,
+  unitMinutes: 'Min.',
+  defaultMark: '(Standard)',
+  isDefault: s => `${s} (Standard)`,
+  off: 'aus',
+  offSafety: p => `aus (Notbremse ${p})`,
+  notSet: 'nicht gesetzt',
+  save: 'speichern',
+  readAnew: 'Limits neu lesen',
+  reading: 'Lese die Limits vom Server …',
+  read: 'Limits neu gelesen.',
+  saved: what => `Gespeichert: ${what}.`,
+  notSaved: err => `Nicht gespeichert: ${err}`,
+  unchanged: what => `Unverändert: ${what}.`,
+}
+const PANE_TEXT: Record<Lang, typeof EN> = { en: EN, de: DE }
+const DE_DAYS: Record<string, string> = { Sun: 'So', Mon: 'Mo', Tue: 'Di', Wed: 'Mi', Thu: 'Do', Fri: 'Fr', Sat: 'Sa' }
+
+const EMPTY_PANE: PaneView = { at: '', bars: [], noLimits: '', settings: [], last: '', lastFailed: false }
+const paneView = atom({ plugin: 'ctm', key: 'pane' } as const, EMPTY_PANE, { shape: 'pane-1' })
+let paneLang: Lang = 'en'
+let paneOpened = false // the pane was drawn in this session: the ticker keeps its figures current
+let paneLast = { text: '', failed: false }
+// The engine empties a field on Enter and keeps it so while the same field is drawn: after a
+// save the field is drawn anew (a new key), holding the value saved.
+const paneFieldGen = new Map<PaneSettingKey, number>()
+const fieldKey = (key: PaneSettingKey) => `set:${key}${paneFieldGen.get(key) ? `:${paneFieldGen.get(key)}` : ''}`
+
+function langOf(v: unknown): Lang | null {
+  const s = String(v ?? '').trim().toLowerCase()
+  if (!s || s === 'c' || s === 'posix' || s.startsWith('c.')) return null
+  return s.startsWith('de') || s.startsWith('german') ? 'de' : 'en'
+}
+
+// Claude Code's language setting, else the locale.
+async function resolvePaneLang($: EngineInterface): Promise<Lang> {
+  const setting = await safe(() => $.settings.read({ key: 'language' }))
+  const chosen = langOf(typeof setting === 'string' ? setting : '')
+  if (chosen) return chosen
+  for (const v of [await safe(() => $.env.get('LC_ALL')), await safe(() => $.env.get('LC_MESSAGES')), await safe(() => $.env.get('LANG'))]) {
+    const l = langOf(v)
+    if (l) return l
+  }
+  return 'en'
+}
+
+function paneClock(ms: number, ref: number): string {
+  const s = fmtClock(ms, ref)
+  return paneLang === 'de' ? s.replace(/^(Sun|Mon|Tue|Wed|Thu|Fri|Sat)\b/, d => DE_DAYS[d] ?? d) : s
+}
+
+function paneSettings(): PaneSetting[] {
+  const t = PANE_TEXT[paneLang]
+  const ct = compactThresholdSetting()
+  const parsed = parseThreshold(ct)
+  const compactShown = ct === 'off' ? t.off : parsed ? fmtThreshold(parsed) : t.notSet
+  const pause = (key: keyof typeof PANE_PAUSE): PaneSetting => {
+    const kind = PANE_PAUSE[key]
+    const v = pauseAt(kind)
+    const safetyNet = fmtPercent(FALLBACK_PAUSE_AT[kind])
+    return {
+      key,
+      name: t[key],
+      shown: v > 0 ? fmtPercent(v) : t.offSafety(safetyNet),
+      raw: v > 0 ? String(v) : t.off,
+      extra: v > 0 ? '%' : t.safety(safetyNet),
+    }
+  }
+  const intervalDefault = settings?.intervalMinutes === undefined
+  const compactDefault = settings?.compactThreshold === undefined && parsed !== null
+  return [
+    {
+      key: 'interval',
+      name: t.interval,
+      shown: intervalDefault ? t.isDefault(t.minutes(intervalMinutes())) : t.minutes(intervalMinutes()),
+      raw: String(intervalMinutes()),
+      extra: intervalDefault ? t.isDefault(t.unitMinutes) : t.unitMinutes,
+    },
+    {
+      key: 'compact',
+      name: t.compact,
+      shown: compactDefault ? t.isDefault(compactShown) : compactShown,
+      raw: ct === 'off' ? t.off : parsed ? fmtThreshold(parsed) : '',
+      extra: compactDefault ? t.defaultMark : ct !== 'off' && !parsed ? t.notSet : '',
+    },
+    pause('pause5h'),
+    pause('pause7d'),
+    pause('pausemodel'),
+  ]
+}
+
+// What the pane draws, from the figures the blocks go by.
+async function buildPane($: EngineInterface): Promise<PaneView> {
+  const t = PANE_TEXT[paneLang]
+  await ensureTimeZone($)
+  await ensureSettings($)
+  const now = await $.clock.now()
+  const u = await $.session.usage({ breakdown: 'summary' })
+  const c = u.context
+  const clock = (ms: number) => paneClock(ms, now)
+  const bars: PaneBar[] = []
+
+  const ct = parseThreshold(compactThresholdSetting())
+  const ctTokens = ct ? thresholdTokens(ct, c.window) : null
+  const auto = c.breakdown?.autoCompactThreshold
+  const percent = c.percent ?? (c.tokens !== undefined && c.window > 0 ? Math.round((c.tokens / c.window) * 100) : 0)
+  bars.push({
+    key: 'context',
+    name: t.context,
+    percent,
+    text: c.tokens === undefined ? '?' : fmtPercent(percent),
+    detail: [
+      t.contextDetail(c.tokens === undefined ? '?' : fmtTokens(c.tokens), fmtTokens(c.window)),
+      ct ? t.compactAt(fmtThreshold(ct)) : t.compactOff,
+      ...(auto !== undefined ? [t.autoAt(fmtTokens(auto))] : []),
+    ].join(' · '),
+    mark: ctTokens !== null && c.window > 0 ? Math.min(100, (ctTokens / c.window) * 100) : 0,
+    tone: ctTokens === null || c.tokens === undefined ? 'ok' : c.tokens >= ctTokens ? 'full' : c.tokens >= 0.8 * ctTokens ? 'high' : 'ok',
+  })
+
+  const rateLimits = limitsNow(u.rateLimits, now).filter(r => isLimitKind(r.kind) || r.kind.startsWith(SCOPED))
+  const model = rateLimits.some(r => r.kind.startsWith(SCOPED)) ? await sessionModel($) : null
+  for (const r of rateLimits) {
+    const pause: PauseKind | null = isLimitKind(r.kind) ? r.kind : isLimitOfModel(r.kind, model) ? 'model' : null
+    const own = pause ? pauseAt(pause) : 0
+    const mark = pause ? (own > 0 ? own : FALLBACK_PAUSE_AT[pause]) : 0
+    const stale = readingIsStale(r, now)
+    const p = stale ? 0 : Math.max(0, Math.min(100, r.percentUsed))
+    const parts: string[] = []
+    if (r.resetsAt) {
+      const at = Date.parse(r.resetsAt)
+      parts.push(stale ? t.resetSince(clock(at)) : t.resets(clock(at), fmtSpan(now, at)))
+    }
+    parts.push(pause ? (own > 0 ? t.pauseFrom(fmtPercent(own)) : t.safety(fmtPercent(mark))) : t.otherModel)
+    if (r.asOf !== undefined) parts.push(t.asOfShort(clock(r.asOf)))
+    bars.push({
+      key: r.kind,
+      name: r.kind === 'five_hour' ? t.fiveHour : r.kind === 'seven_day' ? t.sevenDay : t.modelLimit(r.kind.slice(SCOPED.length)),
+      percent: p,
+      text: fmtPercent(r.percentUsed),
+      detail: parts.join(' · '),
+      mark,
+      tone: mark ? (p >= mark ? 'full' : p >= mark - 10 ? 'high' : 'ok') : p >= FALLBACK_PAUSE_AT.model ? 'full' : p >= 80 ? 'high' : 'ok',
+    })
+  }
+
+  return {
+    at: clock(now),
+    bars,
+    noLimits: rateLimits.length === 0 ? t.noLimits : '',
+    settings: paneSettings(),
+    last: paneLast.text,
+    lastFailed: paneLast.failed,
+  }
+}
+
+// Writes the pane's figures; a write that changes nothing redraws nothing.
+async function refreshPane($: EngineInterface): Promise<PaneView> {
+  const view = await buildPane($)
+  await update($, paneView, prev => (JSON.stringify(prev) === JSON.stringify(view) ? prev : view))
+  return view
+}
+
+// Opens the pane; false where no surface draws one.
+async function openPane($: EngineInterface): Promise<boolean> {
+  paneLang = await resolvePaneLang($)
+  paneLast = { text: '', failed: false }
+  const view = await refreshPane($)
+  const rows = Math.min(PANE_MAX_ROWS, 14 + 3 * view.bars.length + view.settings.length)
+  const r = await safe(() => $.ui.open({ id: PANE, title: PANE_TEXT[paneLang].title, focus: true, closeOnEscape: true, rows, columns: PANE_COLUMNS }))
+  if (r?.isPlaced === true) paneOpened = true
+  return r?.isPlaced === true
+}
+
+// What − or + makes of a setting; undefined where it stays as it is.
+function steppedValue(key: PaneSettingKey, dir: 1 | -1): unknown {
+  if (key === 'interval') {
+    const n = clampInterval(intervalMinutes() + dir)
+    return n === intervalMinutes() ? undefined : n
+  }
+  if (key === 'compact') {
+    const t = parseThreshold(compactThresholdSetting())
+    if (!t) return dir > 0 ? DEFAULT_COMPACT_THRESHOLD : undefined
+    if ('percent' in t) {
+      const p = Math.min(100, Math.max(5, Math.round(t.percent / 5) * 5 + 5 * dir))
+      return p === t.percent ? undefined : `${p}%`
+    }
+    const n = Math.max(COMPACT_STEP, Math.round(t.tokens / COMPACT_STEP) * COMPACT_STEP + COMPACT_STEP * dir)
+    return n === t.tokens ? undefined : n
+  }
+  const v = pauseAt(PANE_PAUSE[key])
+  if (v <= 0) return dir > 0 ? PAUSE_FIRST : undefined
+  const n = v + dir
+  if (n > 100) return undefined
+  return n < PAUSE_LOWEST ? 'off' : n
+}
+
+// A change made in the pane: saved as /ctm saves it, said in the pane, and told to the
+// model with a block, so a threshold it already passed shows at once.
+async function paneChange($: EngineInterface, key: PaneSettingKey, value: unknown): Promise<void> {
+  const t = PANE_TEXT[paneLang]
+  const describe = () => {
+    const s = paneSettings().find(x => x.key === key)
+    return s ? `${s.name} ${s.shown}` : key
+  }
+  if (value === undefined) {
+    paneLast = { text: t.unchanged(describe()), failed: false }
+    await refreshPane($)
+    return
+  }
+  const err = await changeSettings($, { [PANE_KEYS[key]]: value })
+  paneLast = err ? { text: t.notSaved(err), failed: true } : { text: t.saved(describe()), failed: false }
+  await refreshPane($)
+  if (err) return
+  const answer = await settingsAnswer($, true)
+  lastSent.set('main', await $.clock.now())
+  await safe(() =>
+    $.session.append({ message: { type: 'user', content: [{ type: 'text', text: `[The user changed the CTM settings in the /ctm pane.]\n${answer}` }] } } as never),
+  )
+}
+
+// What the person typed into a field: "default" goes back, "aus" is German for off.
+function typedValue(raw: string): unknown {
+  const v = raw.trim().toLowerCase()
+  if (!v) return undefined
+  if (v === 'default' || v === 'standard') return null
+  if (v === 'aus') return 'off'
+  return v.replace(/\s*(min\.?|minutes?|minuten)$/, '').replace(/\s+%$/, '%')
+}
+
 export const register: Register = (on, options) => {
   configIntervalMinutes = clampInterval(Number(options.intervalMinutes ?? 3) || 3)
   configCompactThreshold = String(options.compactThreshold ?? DEFAULT_COMPACT_THRESHOLD).trim().toLowerCase()
@@ -2008,6 +2331,10 @@ export const register: Register = (on, options) => {
   attachToPrompts = options.attachToPrompts !== false
   configuredTimeZone = String(options.timeZone ?? '')
   timeZone = null
+  paneLang = 'en'
+  paneOpened = false
+  paneLast = { text: '', failed: false }
+  paneFieldGen.clear()
 
   // ---------------------------------------------------------------- Session
 
@@ -2312,7 +2639,8 @@ export const register: Register = (on, options) => {
       $.command.register({
         name: 'ctm',
         description:
-          'CTM settings: /ctm shows them; /ctm interval 5 · /ctm compact 300k|30%|off|default · ' +
+          'CTM: /ctm opens a pane with the context, the limits and their marks, and the settings to change; ' +
+          '/ctm show prints the settings · /ctm interval 5 · /ctm compact 300k|30%|off|default · ' +
           '/ctm pause5h 80|off|default · /ctm pause7d 90|off|default',
       }),
     )
@@ -2329,29 +2657,136 @@ export const register: Register = (on, options) => {
   on('command.run', { command: 'ctm' }, async ($, e) => {
     const [what = '', raw = ''] = e.args.trim().toLowerCase().split(/\s+/)
     const value = raw === 'default' ? null : raw
-    const key = {
-      interval: 'intervalMinutes',
-      compact: 'compactThreshold',
-      pause5h: 'fiveHourPauseAt',
-      pause7d: 'sevenDayPauseAt',
-      pausemodel: 'modelPauseAt',
-    }[what]
+    const key = (PANE_KEYS as Record<string, keyof SettingsChange | undefined>)[what]
+    if (what === 'show') {
+      await ensureSettings($)
+      return { text: describeSettings() }
+    }
     if (what && (!key || raw === '')) {
       return {
         text:
-          'Usage: /ctm · /ctm interval 5 · /ctm compact 300k|30%|off|default · /ctm pause5h 80|off|default · ' +
-          '/ctm pause7d 90|off|default · /ctm pausemodel 90|off|default',
+          'Usage: /ctm (opens the pane) · /ctm show · /ctm interval 5 · /ctm compact 300k|30%|off|default · ' +
+          '/ctm pause5h 80|off|default · /ctm pause7d 90|off|default · /ctm pausemodel 90|off|default',
       }
     }
     if (key) {
       const err = await changeSettings($, { [key]: value })
       if (err) return { text: `CTM: ${err}` }
-    } else await ensureSettings($)
-    if (!key) return { text: describeSettings() }
+      if (paneOpened) await safe(() => refreshPane($))
+    } else {
+      await ensureSettings($)
+      // Alone it opens the pane; where no surface draws one, the settings as text.
+      if (await openPane($)) return { text: PANE_TEXT[paneLang].opened }
+      return { text: describeSettings() }
+    }
     await refreshForBlock($)
     const answer = await settingsAnswer($, true)
     lastSent.set('main', await $.clock.now())
     return { text: answer, context: [`The user changed the CTM settings with /ctm.\n${answer}`] }
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text, Button } = $.ui.resolve(e)
+    // Mobile draws no text fields: − and + (or /ctm with a value) change the settings there.
+    const Input = e.surface === 'mobile' ? null : $.ui.resolve(e).Input
+    paneOpened = true
+    const v = await read($, paneView)
+    const t = PANE_TEXT[paneLang]
+    const keyed = e.surface === 'terminal'
+    const hint = (key: string) => (keyed ? [<Text dimColor>{` (${key})`}</Text>] : [])
+    const columns = e.props.bodyColumns
+    const nameWidth = Math.max(0, ...v.bars.map(b => b.name.length))
+    const width = Math.max(8, Math.min(30, columns - nameWidth - 2 - 6))
+    const TONE = { ok: 'success', high: 'warning', full: 'error' } as const
+    // The used part in its tone, the rest dim, and ┃ where the mark sits.
+    const bar = (b: PaneBar) => {
+      const used = b.percent <= 0 ? 0 : Math.max(1, Math.min(width, Math.round((b.percent / 100) * width)))
+      const markAt = b.mark > 0 ? Math.min(width - 1, Math.max(0, Math.round((b.mark / 100) * width) - 1)) : -1
+      const out: ReturnType<typeof Text>[] = []
+      const run = (from: number, to: number, filled: boolean) => {
+        if (to > from) out.push(filled ? <Text color={TONE[b.tone]}>{'█'.repeat(to - from)}</Text> : <Text dimColor>{'░'.repeat(to - from)}</Text>)
+      }
+      if (markAt < 0) {
+        run(0, used, true)
+        run(used, width, false)
+        return out
+      }
+      run(0, Math.min(used, markAt), true)
+      run(Math.min(used, markAt), markAt, false)
+      out.push(markAt < used ? <Text color={TONE[b.tone]} bold>{'┃'}</Text> : <Text>{'┃'}</Text>)
+      run(markAt + 1, Math.max(used, markAt + 1), true)
+      run(Math.max(used, markAt + 1), width, false)
+      return out
+    }
+    const labelWidth = Math.max(0, ...v.settings.map(s => s.name.length))
+    const step = (key: PaneSettingKey, dir: 1 | -1) => () => paneChange($, key, steppedValue(key, dir))
+    const submit = (key: PaneSettingKey) => async (raw: string) => {
+      paneFieldGen.set(key, (paneFieldGen.get(key) ?? 0) + 1)
+      await paneChange($, key, typedValue(raw))
+    }
+    const refresh = async () => {
+      paneLast = { text: t.reading, failed: false }
+      await refreshPane($)
+      const note = await refreshOnDemand($)
+      paneLast = note ? { text: note, failed: true } : { text: t.read, failed: false }
+      await refreshPane($)
+    }
+    return (
+      <Box flexDirection="column">
+        <Text dimColor>{t.asOf(v.at)}</Text>
+        {v.bars.map(b => (
+          <Box key={`bar:${b.key}`} flexDirection="column" marginTop={1}>
+            <Text>
+              <Text bold>{b.name.padEnd(nameWidth)}</Text>
+              {'  '}
+              {...bar(b)}
+              {' '}
+              {b.tone === 'ok' ? <Text>{b.text.padStart(5)}</Text> : <Text color={TONE[b.tone]}>{b.text.padStart(5)}</Text>}
+            </Text>
+            <Text dimColor wrap="wrap">{`  ${b.detail}`}</Text>
+          </Box>
+        ))}
+        {...(v.noLimits ? [<Box key="no-limits" marginTop={1}><Text dimColor wrap="wrap">{v.noLimits}</Text></Box>] : [])}
+        <Box flexDirection="column" marginTop={1}>
+          <Text bold>{t.settings}</Text>
+          <Text dimColor wrap="wrap">{Input ? t.settingsHint : t.settingsHintMobile}</Text>
+        </Box>
+        {v.settings.map(s => (
+          <Box key={`setting:${s.key}`} flexDirection="row">
+            <Button key={`down:${s.key}`} plain onPress={step(s.key, -1)}>{'[−]'}</Button>
+            <Text>{' '}</Text>
+            <Button key={`up:${s.key}`} plain onPress={step(s.key, 1)}>{'[+]'}</Button>
+            <Text>{' '}</Text>
+            {Input ? (
+              <Box flexDirection="row">
+                <Text>{`${s.name.padEnd(labelWidth)}  `}</Text>
+                <Input key={fieldKey(s.key)} value={s.raw} submitLabel={t.save} onSubmit={submit(s.key)} />
+              </Box>
+            ) : (
+              <Text>
+                {s.name.padEnd(labelWidth)}
+                {'  '}
+                <Text bold>{s.shown}</Text>
+              </Text>
+            )}
+            {Input && s.extra ? <Text dimColor>{` ${s.extra}`}</Text> : ''}
+          </Box>
+        ))}
+        <Box flexDirection="column" marginTop={1}>
+          <Box flexDirection="row">
+            <Button key="refresh" hotkey="r" autoFocus onPress={refresh}>
+              {t.readAnew}
+              {...hint('r')}
+            </Button>
+          </Box>
+          {v.last ? (
+            <Text {...(v.lastFailed ? { color: 'error' as const } : {})} wrap="wrap" maxLines={3}>{`${v.lastFailed ? '✗' : '✓'} ${v.last}`}</Text>
+          ) : (
+            ''
+          )}
+        </Box>
+      </Box>
+    )
   })
 
   on('session.end', async ($, e, next) => {

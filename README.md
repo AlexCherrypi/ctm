@@ -247,8 +247,28 @@ take precedence over the options below.
 
 ## `/ctm` – your own way to change them
 
+`/ctm` alone opens **the pane**, one page:
+
+- **The figures as bars**: the context window, the 5-hour and the 7-day limit and a model's own
+  weekly limit (e.g. Fable's), each with its figure, `┃` where its mark sits (the compact
+  threshold, the pause threshold, or the built-in safety net where none is set), and under it
+  when it resets. A limit's bar turns yellow within 10 points of its mark and red from it, the
+  context's from 80% of the compact threshold and from the threshold itself. The figures
+  follow the readings while the pane is open; **Read the limits anew** (`r`) takes one from the
+  server at once.
+- **The settings**, each a field – type a value and press Enter (`default` goes back to the
+  default, `off` turns it off) – with `[−]` and `[+]` beside it: the interval by a minute, the
+  compact threshold by 50k (or 5% where it is a percent), a pause threshold by a point (`+` from
+  off starts at 90%, `−` below 50% turns it off). A line under them says how the change went.
+
+The model is told of every change, with a block, so a threshold it already passed shows at
+once. Mobile draws no fields: `[−]` and `[+]` work there, or `/ctm` with a value. Where no
+surface draws a pane, `/ctm` prints the settings. In English or German (Claude Code's
+language setting, else the locale).
+
 ```
-/ctm                          show the settings
+/ctm                          open the pane
+/ctm show                     show the settings as text
 /ctm interval 5               updates every 5 minutes
 /ctm compact 300k             compact threshold (also 30%, off, default)
 /ctm pause5h 80               pause at 80% of the 5-hour limit (also off, default)

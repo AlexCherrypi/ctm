@@ -2377,3 +2377,141 @@ describe('wake-ups that must not get lost', () => {
     expect(seen.spawns).toContainEqual(['ping', '-n', '4', '127.0.0.1'])
   })
 })
+
+describe('the pane', () => {
+  const PANE = {
+    plugin: 'ctm',
+    component: 'Pane',
+    requestId: 'ctm',
+    surface: 'terminal',
+    props: { title: 'CTM', isFocused: true, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 34 }, view: {} },
+  } as const
+  type Found = { text?: string } | undefined
+  type Mounted = Awaited<ReturnType<Engine['ui']['mount']>>
+  const NOW = Date.parse('2026-10-08T14:00:00.000Z')
+  const SCOPED_USAGE: Usage = {
+    ...USAGE,
+    rateLimits: [...USAGE.rateLimits, { kind: 'seven_day_scoped:Opus', percentUsed: 100, resetsAt: '2026-10-12T09:00:00.000Z' }],
+  }
+
+  // A surface that draws the pane, and what the model was told from it.
+  function paneWorld(on: On, opts: { lang?: string; usage?: Usage } = {}) {
+    const seen = world(on, opts.usage)
+    const told: string[] = []
+    on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+    on('session.append', (_$, e, next) => {
+      told.push(JSON.stringify(e))
+      return next(e)
+    })
+    if (opts.lang) on('env.get', (_$, e) => ({ value: (e as unknown as { name: string }).name === 'LANG' ? opts.lang : undefined }) as never)
+    return { seen, told }
+  }
+  const text = async (ui: Mounted, re: RegExp) => ((await ui.find({ type: 'Text', text: re } as never)) as Found)?.text
+  // A field is drawn anew after each save (set:compact, set:compact:1, …): typed into as drawn now.
+  const type = async (ui: Mounted, key: string, value: string) => {
+    const fields = (await ui.findAll({ type: 'Input' } as never)) as { key?: string }[]
+    const drawn = fields.find(f => f.key === key || f.key?.startsWith(`${key}:`))?.key ?? key
+    return (ui as unknown as { input: (a: unknown) => Promise<unknown> }).input({ key: drawn, text: value })
+  }
+
+  test('/ctm opens it: the context and each limit as a bar with its mark, then the settings', async ($, on) => {
+    paneWorld(on, { usage: SCOPED_USAGE })
+    mock.store(on, { settings: { pauseAt: { five_hour: 80 } } })
+    mock.clock(on, { now: NOW })
+    const r = await $.command.run({ command: 'ctm', args: '' } as never)
+    expect(r.text).toContain('CTM pane opened')
+    const ui = await $.ui.mount(PANE as never)
+    expect(await text(ui, /^Context .*█.*░.*┃ +42%$/)).toBeTruthy()
+    expect(await text(ui, /84k of 200k tokens · compact reminder from 350k/)).toBeTruthy()
+    expect(await text(ui, /^5-hour .*┃.* 23\.5%$/)).toBeTruthy()
+    expect(await text(ui, /resets .*\(in 3 h 0 min\) · pause from 80%/)).toBeTruthy()
+    expect(await text(ui, /^7-day .* 41\.2%$/)).toBeTruthy()
+    expect(await text(ui, /safety net 97%/)).toBeTruthy()
+    // Another model's own limit is shown, but holds this session (on Opus) back only as its own.
+    expect(await text(ui, /^Opus \(7-day\) .* 100%$/)).toBeTruthy()
+    // The settings: a field each, − and + beside it.
+    expect(await ui.find({ type: 'Input', key: 'set:pause5h' } as never)).toBeTruthy()
+    expect(await ui.find({ type: 'Button', key: 'up:compact' } as never)).toBeTruthy()
+    expect(await text(ui, /^safety net 95%|^ safety net 97%/)).toBeTruthy()
+    await ui.unmount()
+  })
+
+  test('− and + and the fields change the settings; the pane says how it went, the model is told', async ($, on) => {
+    const { told } = paneWorld(on)
+    mock.store(on)
+    mock.clock(on, { now: NOW })
+    await $.command.run({ command: 'ctm', args: '' } as never)
+    const ui = await $.ui.mount(PANE as never)
+    await ui.press({ key: 'up:pause5h' } as never) // off → 90
+    expect(await text(ui, /^✓ Saved: Pause at 5-hour 90%\.$/)).toBeTruthy()
+    expect(told.join('\n')).toContain('[The user changed the CTM settings in the /ctm pane.]')
+    expect(told.join('\n')).toContain('fiveHourPauseAt: 90%')
+    await ui.press({ key: 'up:pause5h' } as never)
+    await ui.press({ key: 'down:interval' } as never)
+    expect(await text(ui, /^✓ Saved: Update interval 2 min\.$/)).toBeTruthy()
+    await ui.press({ key: 'down:compact' } as never)
+    expect(await text(ui, /^✓ Saved: Compact threshold 300k\.$/)).toBeTruthy()
+    await type(ui, 'set:compact', '30 %')
+    expect(await text(ui, /^✓ Saved: Compact threshold 30%\.$/)).toBeTruthy()
+    expect(await text(ui, /compact reminder from 30%/)).toBeTruthy()
+    await type(ui, 'set:pause7d', 'lots')
+    expect(await text(ui, /^✗ Not saved: sevenDayPauseAt must be/)).toBeTruthy()
+    await type(ui, 'set:compact', 'default')
+    expect(await text(ui, /^✓ Saved: Compact threshold 350k \(default\)\.$/)).toBeTruthy()
+    // Kept as /ctm keeps them.
+    const shown = String((await $.command.run({ command: 'ctm', args: 'show' } as never)).text)
+    expect(shown).toContain('fiveHourPauseAt: 91%')
+    expect(shown).toContain('intervalMinutes: 2')
+    expect(shown).toContain('compactThreshold: 350k (default)')
+    await ui.unmount()
+  })
+
+  test('a threshold set below the current figure shows at once, for the model too', async ($, on) => {
+    const { told } = paneWorld(on)
+    mock.store(on)
+    mock.clock(on, { now: NOW })
+    await $.command.run({ command: 'ctm', args: '' } as never)
+    const ui = await $.ui.mount(PANE as never)
+    await type(ui, 'set:pause5h', '20')
+    expect(await text(ui, /^5-hour .* 23\.5%$/)).toBeTruthy()
+    expect(await text(ui, /pause from 20%/)).toBeTruthy()
+    expect(told.join('\n')).toContain('a threshold you just set is already passed')
+    await ui.unmount()
+  })
+
+  test('on mobile, no fields: − and + and a hint on /ctm', async ($, on) => {
+    paneWorld(on)
+    mock.store(on)
+    mock.clock(on, { now: NOW })
+    await $.command.run({ command: 'ctm', args: '' } as never)
+    const ui = await $.ui.mount({ ...PANE, surface: 'mobile' } as never)
+    expect(await ui.find({ type: 'Input' } as never)).toBeUndefined()
+    expect(await text(ui, /\/ctm pause5h 90/)).toBeTruthy()
+    expect(await text(ui, /^Pause at 7-day +off \(safety net 97%\)$/)).toBeTruthy()
+    await ui.press({ key: 'up:pause7d' } as never)
+    expect(await text(ui, /^Pause at 7-day +90%$/)).toBeTruthy()
+    await ui.unmount()
+  })
+
+  test('German, where the locale is', async ($, on) => {
+    paneWorld(on, { lang: 'de_DE.UTF-8' })
+    mock.store(on)
+    mock.clock(on, { now: NOW })
+    expect((await $.command.run({ command: 'ctm', args: '' } as never)).text).toContain('CTM-Pane geöffnet')
+    const ui = await $.ui.mount(PANE as never)
+    expect(await text(ui, /^Kontext /)).toBeTruthy()
+    expect(await text(ui, /84k von 200k Tokens · Compact-Erinnerung ab 350k/)).toBeTruthy()
+    expect(await text(ui, /Reset .*\(in 3 h 0 min\) · Notbremse 95%/)).toBeTruthy()
+    await ui.press({ key: 'up:pausemodel' } as never)
+    expect(await text(ui, /^✓ Gespeichert: Pause bei Modell-Limit 90%\.$/)).toBeTruthy()
+    await ui.unmount()
+  })
+
+  test('/ctm show and a surface that draws no pane give the settings as text', async ($, on) => {
+    world(on)
+    mock.store(on)
+    mock.clock(on, { now: NOW })
+    expect((await $.command.run({ command: 'ctm', args: 'show' } as never)).text).toContain('CTM settings:')
+    expect((await $.command.run({ command: 'ctm', args: '' } as never)).text).toContain('CTM settings:')
+  })
+})

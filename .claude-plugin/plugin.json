@@ -1,7 +1,7 @@
 {
   "name": "ctm",
-  "version": "0.18.1",
-  "description": "Context and Token Manager: keeps the model informed about its context window and the 5-hour / 7-day rate limits (and a model's own weekly limit, e.g. Fable's – past it the session falls back to another model, e.g. Opus, and back once it has room), each with its change since the last report, and lets it compact or clear itself, switch its own model, change its own effort turn Ultracode on or off or turn Remote Control on or off – always with a resume prompt. /ctm opens a pane with the figures as bars and the settings to change.",
+  "version": "0.19.0",
+  "description": "Context and Token Manager: keeps the model informed about its context window and the 5-hour / 7-day rate limits (and a model's own weekly limit, e.g. Fable's – past it the session falls back to another model, e.g. Opus, and back once it has room), each with its change since the last report, and lets it compact or clear itself, switch its own model, change its own effort turn Ultracode on or off or turn Remote Control on or off – always with a resume prompt. /ctm opens a pane with the figures as bars and the settings to change. Each reading of the limits also goes to ~/.claude/ctm/limits.json, for other programs on the machine to show.",
   "author": {
     "name": "AlexCherrypi"
   },
@@ -54,6 +54,12 @@
       "title": "Minimum time between effort changes (minutes)",
       "description": "Guards against loops in which the model keeps changing its own effort or turning Ultracode on and off (each timed on its own). Independent of the compact/clear/model switch pause. 0 = no pause.",
       "default": 10
+    },
+    "limitsFile": {
+      "type": "boolean",
+      "title": "Write the limits to a file",
+      "description": "Writes each reading of the 5-hour and 7-day limits to ~/.claude/ctm/limits.json (in CLAUDE_CONFIG_DIR where that is set): the account's short name, each limit with its reset time, and when and how it was measured – no email, token or ID. Other programs on the machine can show them from there without asking the server.",
+      "default": true
     },
     "attachToPrompts": {
       "type": "boolean",

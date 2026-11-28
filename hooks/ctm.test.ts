@@ -78,7 +78,12 @@ type WorldOpts = {
   savesDefaultIn?: { path: string; files: Record<string, string> }
   // Runs while /model runs, before it answers: where the engine raises PreModelSwitch.
   duringModel?: () => Promise<void>
+  // The files, by path: fs.read, fs.write and fs.list go to them, and mv / cmd's move move one over another.
+  files?: Record<string, string>
 }
+
+// A path as the files map keys it: forward slashes, no drive.
+const filePath = (p: string) => p.replace(/\\/g, '/').replace(/^[A-Za-z]:(?=\/)/, '')
 
 function world(on: On, initial: Usage = USAGE, opts: WorldOpts = {}) {
   const usage = { current: initial }
@@ -99,9 +104,22 @@ function world(on: On, initial: Usage = USAGE, opts: WorldOpts = {}) {
     refusePrompts: { on: false },
     // While set, the engine drops each prompt with this reason (it resolves { drop }).
     dropPrompts: { reason: null as string | null },
+    // Each move of one file over another (mv, cmd's move), as argv.
+    moves: [] as string[][],
+    // While on, a move fails, as when a reader holds the file open on Windows.
+    refuseMoves: { on: false },
   }
   on('process.run', (_$, e) => {
     const { argv, init } = e as unknown as { argv: string[]; init?: { stdin?: string } }
+    if (argv[0] === 'mv' || (argv[0] === 'cmd' && argv.includes('move'))) {
+      seen.moves.push(argv)
+      const [from, to] = argv.slice(-2).map(filePath) as [string, string]
+      const files = opts.files
+      if (seen.refuseMoves.on || !files || files[from] === undefined) return { value: { exitCode: 1, stdout: '', stderr: 'cannot move' } } as never
+      files[to] = files[from]!
+      delete files[from]
+      return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
+    }
     if (init?.stdin?.includes('"get_usage"')) {
       seen.usageFetches.push({ argv, init })
       const answer = seen.server.current
@@ -115,6 +133,24 @@ function world(on: On, initial: Usage = USAGE, opts: WorldOpts = {}) {
   // The effort the session started with (CLAUDE_EFFORT); left out, the time tests own env.get.
   if (opts.effort) on('env.get', (_$, e) => ({ value: (e as unknown as { name: string }).name === 'CLAUDE_EFFORT' ? opts.effort : undefined }) as never)
   on('session.model', () => ({ value: model.current }) as never)
+  if (opts.files) {
+    const files = opts.files
+    on('fs.read', (_$, e) => {
+      const text = files[filePath(e.path)]
+      if (text === undefined) throw new Error(`${e.path} failed: ENOENT`)
+      return { value: text } as never
+    })
+    on('fs.write', (_$, e) => {
+      files[filePath(e.path)] = e.text
+      return { value: undefined } as never
+    })
+    on('fs.list', (_$, e) => {
+      const dir = `${filePath(e.path)}/`
+      const names = Object.keys(files).filter(p => p.startsWith(dir) && !p.slice(dir.length).includes('/'))
+      if (names.length === 0) throw new Error(`${e.path} failed: ENOENT`)
+      return { value: names.map(p => ({ name: p.slice(dir.length), kind: 'file', size: files[p]!.length, mtimeMs: 0, isLink: false })) } as never
+    })
+  }
   // The existence check: a one-token request; 404 for a name the API does not know.
   on('model.complete', (_$, e) => {
     seen.checks.push(e.model)
@@ -1138,12 +1174,12 @@ describe('switch_model', () => {
     const seen = world(on, USAGE, { savesDefaultIn: { path, files } })
     on('env.get', (_$, e) => ({ value: (e as unknown as { name: string }).name === 'HOME' ? '/home/u' : undefined }) as never)
     on('fs.read', (_$, e) => {
-      const text = files[(e as unknown as { path: string }).path]
+      const text = files[filePath((e as unknown as { path: string }).path)]
       if (text === undefined) throw new Error('ENOENT')
       return { value: text } as never
     })
     on('fs.write', (_$, e) => {
-      files[e.path] = e.text
+      files[filePath(e.path)] = e.text
       return { value: undefined } as never
     })
     const clock = mock.clock(on, { now: 1_000_000 })
@@ -1163,9 +1199,9 @@ describe('switch_model', () => {
     const files: Record<string, string> = { [path]: '{\n  "theme": "dark"\n}\n' }
     const seen = world(on, USAGE, { savesDefaultIn: { path, files } })
     on('env.get', (_$, e) => ({ value: (e as unknown as { name: string }).name === 'HOME' ? '/home/u' : undefined }) as never)
-    on('fs.read', (_$, e) => ({ value: files[(e as unknown as { path: string }).path] ?? '' }) as never)
+    on('fs.read', (_$, e) => ({ value: files[filePath((e as unknown as { path: string }).path)] ?? '' }) as never)
     on('fs.write', (_$, e) => {
-      files[e.path] = e.text
+      files[filePath(e.path)] = e.text
       return { value: undefined } as never
     })
     const clock = mock.clock(on, { now: 1_000_000 })
@@ -2143,7 +2179,7 @@ describe('server readings', () => {
     const who = { current: 'acct-1' }
     on('env.get', (_$, e) => ({ value: (e as unknown as { name: string }).name === 'HOME' ? '/home/u' : undefined }) as never)
     on('fs.read', (_$, e) => {
-      if ((e as unknown as { path: string }).path !== '/home/u/.claude.json') throw new Error('ENOENT')
+      if (filePath((e as unknown as { path: string }).path) !== '/home/u/.claude.json') throw new Error('ENOENT')
       return { value: JSON.stringify({ oauthAccount: { accountUuid: who.current, emailAddress: 'x' } }) } as never
     })
     const clock = mock.clock(on, { now: NINE })
@@ -2176,12 +2212,12 @@ describe('server readings', () => {
     }
     on('env.get', (_$, e) => ({ value: (e as unknown as { name: string }).name === 'HOME' ? '/home/u' : undefined }) as never)
     on('fs.stat', (_$, e) => {
-      const text = files[(e as unknown as { path: string }).path]
+      const text = files[filePath((e as unknown as { path: string }).path)]
       if (text === undefined) throw new Error('ENOENT')
       return { value: { kind: 'file', size: text.length, mtimeMs: 0, isLink: false } } as never
     })
     on('fs.read', (_$, e) => {
-      const text = files[(e as unknown as { path: string }).path]
+      const text = files[filePath((e as unknown as { path: string }).path)]
       if (text === undefined) throw new Error('ENOENT')
       return { value: text } as never
     })
@@ -2519,7 +2555,7 @@ describe('wake-ups that must not get lost', () => {
     const unreadable = { current: false }
     on('env.get', (_$, e) => ({ value: (e as unknown as { name: string }).name === 'HOME' ? '/home/u' : undefined }) as never)
     on('fs.read', (_$, e) => {
-      if (unreadable.current || (e as unknown as { path: string }).path !== '/home/u/.claude.json') throw new Error('EBUSY')
+      if (unreadable.current || filePath((e as unknown as { path: string }).path) !== '/home/u/.claude.json') throw new Error('EBUSY')
       return { value: JSON.stringify({ oauthAccount: { accountUuid: 'acct-1' } }) } as never
     })
     const clock = mock.clock(on, { now: NINE })
@@ -2746,5 +2782,151 @@ describe('the pane', () => {
     mock.clock(on, { now: NOW })
     expect((await $.command.run({ command: 'ctm', args: 'show' } as never)).text).toContain('CTM settings:')
     expect((await $.command.run({ command: 'ctm', args: '' } as never)).text).toContain('CTM settings:')
+  })
+})
+
+describe('the limits file', () => {
+  const NINE = Date.parse('2026-10-08T09:00:00.000Z')
+  const FILE = '/home/u/.claude/ctm/limits.json'
+  const STORE = '/home/u/.claude/account-switcher/accounts'
+  const LAURA = { accountUuid: 'acct-1', organizationUuid: 'org-1', emailAddress: 'laura@example.com', displayName: 'Laura Beispiel' }
+  // As the account switcher keeps an account: its label beside the account's tokens.
+  const switcherFile = (label: string | null, org = 'org-1') =>
+    JSON.stringify({ version: 1, accountUuid: 'acct-1', organizationUuid: org, label, email: 'laura@example.com', claudeAiOauth: { accessToken: 'sk-secret' } })
+  const setup = (on: On, extra: Record<string, string> = {}, env: Record<string, string> = { HOME: '/home/u' }, opts: WorldOpts = {}) => {
+    const files: Record<string, string> = { '/home/u/.claude.json': JSON.stringify({ oauthAccount: LAURA }), ...extra }
+    const seen = world(on, USAGE, { ...opts, files })
+    on('env.get', (_$, e) => ({ value: env[(e as unknown as { name: string }).name] }) as never)
+    on('session.start', () => ({ cwd: '/' }) as never)
+    on('turn.step', async function* (_$, e) {
+      return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [] } as never
+    })
+    return { seen, files }
+  }
+  let step = 0
+  const respond = async ($: Engine) => {
+    for await (const _ of $.turn.step({ turnId: 't1', index: step++, model: 'claude-opus-5-5', messageCount: 1 } as never)) void _
+  }
+  const prompt = ($: Engine) => $.prompt.submit({ text: 'go on', origin: { kind: 'user' } } as never)
+  const meter = (five: number) => ({
+    five_hour: { utilization: five, resets_at: '2026-10-08T11:00:00.000Z' },
+    seven_day: { utilization: 41.2, resets_at: '2026-10-12T09:00:00.000Z' },
+    limits: [{ kind: 'five_hour' }, { kind: 'seven_day' }],
+  })
+
+  test('a response\'s reading goes to ~/.claude/ctm/limits.json with the switcher\'s label, nothing else of the account', async ($, on) => {
+    const { seen, files } = setup(on, { [`${STORE}/acct-1_org-1.json`]: switcherFile('laura-work') })
+    const clock = mock.clock(on, { now: NINE })
+    await $.session.start({ cwd: '/' } as never)
+    await prompt($)
+    await respond($)
+    expect(files[FILE]).toBeUndefined() // the ticker writes it
+    await clock.advance(30_000)
+    expect(JSON.parse(files[FILE]!)).toEqual({
+      version: 1,
+      account: 'laura-work',
+      measuredAt: '2026-10-08T09:00:00.000Z',
+      source: 'response',
+      fiveHour: { percent: 23.5, resetsAt: '2026-10-08T17:00:00.000Z' },
+      sevenDay: { percent: 41.2, resetsAt: '2026-10-12T09:00:00.000Z' },
+      writtenAt: '2026-10-08T09:00:30.000Z',
+    })
+    expect(files[FILE]).not.toMatch(/laura@|acct-1|org-1|sk-secret/)
+    // Written beside it first, then moved over it in one step.
+    expect(seen.moves).toEqual([['mv', '-f', `${FILE}.ctm.tmp`, FILE]])
+    expect(Object.keys(files).filter(p => p.endsWith('.tmp'))).toEqual([])
+
+    // Nothing new: the file stays as it is.
+    await clock.advance(60_000)
+    expect(seen.moves).toHaveLength(1)
+    // The next response is written at the next tick.
+    seen.usage.current = { ...USAGE, rateLimits: [{ kind: 'five_hour', percentUsed: 30, resetsAt: '2026-10-08T17:00:00.000Z' }, USAGE.rateLimits[1]!] }
+    await respond($)
+    await clock.advance(30_000)
+    expect(seen.moves).toHaveLength(2)
+    expect(JSON.parse(files[FILE]!)).toMatchObject({ measuredAt: '2026-10-08T09:01:30.000Z', fiveHour: { percent: 30 } })
+  })
+
+  test('a server reading newer than the last response is written as such', async ($, on) => {
+    const { seen, files } = setup(on)
+    const clock = mock.clock(on, { now: NINE })
+    await $.session.start({ cwd: '/' } as never)
+    seen.server.current = meter(12)
+    await $.tool.call({ tool: 'mcp__ctm__status', refresh: true } as never)
+    await clock.advance(30_000)
+    expect(JSON.parse(files[FILE]!)).toMatchObject({
+      account: 'laura', // no switcher: the first name, as the switcher would name the account
+      measuredAt: '2026-10-08T09:00:00.000Z',
+      source: 'server',
+      fiveHour: { percent: 12, resetsAt: '2026-10-08T11:00:00.000Z' },
+      sevenDay: { percent: 41.2, resetsAt: '2026-10-12T09:00:00.000Z' },
+    })
+  })
+
+  test('the newest reading wins: a newer one another session wrote stays', async ($, on) => {
+    const newer = JSON.stringify({ version: 1, account: 'marc', measuredAt: '2026-10-08T09:00:10.000Z', source: 'server' })
+    const { seen, files } = setup(on, { [FILE]: newer })
+    const clock = mock.clock(on, { now: NINE })
+    await $.session.start({ cwd: '/' } as never)
+    await prompt($)
+    await respond($) // 09:00:00, older than the file's
+    await clock.advance(30_000)
+    expect(files[FILE]).toBe(newer)
+    expect(seen.moves).toHaveLength(0)
+    await clock.advance(30_000)
+    await respond($) // 09:01:00, newer
+    await clock.advance(30_000)
+    expect(JSON.parse(files[FILE]!)).toMatchObject({ account: 'laura', measuredAt: '2026-10-08T09:01:00.000Z' })
+  })
+
+  test('signed in to another account CTM has not taken note of yet: nothing is written', async ($, on) => {
+    const { seen, files } = setup(on)
+    const clock = mock.clock(on, { now: NINE })
+    await $.session.start({ cwd: '/' } as never)
+    await prompt($)
+    files['/home/u/.claude.json'] = JSON.stringify({ oauthAccount: { ...LAURA, accountUuid: 'acct-2' } })
+    await respond($)
+    await clock.advance(30_000)
+    expect(files[FILE]).toBeUndefined()
+    expect(seen.moves).toHaveLength(0)
+  })
+
+  test('a move that fails is tried again at the next tick; CTM goes on', async ($, on) => {
+    const { seen, files } = setup(on)
+    const clock = mock.clock(on, { now: NINE })
+    await $.session.start({ cwd: '/' } as never)
+    await prompt($)
+    await respond($)
+    seen.refuseMoves.on = true
+    await clock.advance(30_000)
+    expect(files[FILE]).toBeUndefined()
+    expect(await status($)).toContain('5-hour limit: 23.5% used')
+    seen.refuseMoves.on = false
+    await clock.advance(30_000)
+    expect(JSON.parse(files[FILE]!)).toMatchObject({ measuredAt: '2026-10-08T09:00:00.000Z' })
+  })
+
+  test('on Windows, cmd\'s move puts the file in place', async ($, on) => {
+    const env = { OS: 'Windows_NT', USERPROFILE: 'C:\\Users\\u' }
+    const { seen, files } = setup(on, {}, env)
+    files['/Users/u/.claude.json'] = files['/home/u/.claude.json']!
+    const clock = mock.clock(on, { now: NINE })
+    await $.session.start({ cwd: '/' } as never)
+    await prompt($)
+    await respond($)
+    await clock.advance(30_000)
+    expect(seen.moves).toEqual([['cmd', '/d', '/c', 'move', '/y', 'C:\\Users\\u\\.claude\\ctm\\limits.json.ctm.tmp', 'C:\\Users\\u\\.claude\\ctm\\limits.json']])
+    expect(JSON.parse(files['/Users/u/.claude/ctm/limits.json']!)).toMatchObject({ account: 'laura', source: 'response' })
+  })
+
+  test('limitsFile false: no file', { options: { limitsFile: false } }, async ($, on) => {
+    const { seen, files } = setup(on)
+    const clock = mock.clock(on, { now: NINE })
+    await $.session.start({ cwd: '/' } as never)
+    await prompt($)
+    await respond($)
+    await clock.advance(60_000)
+    expect(files[FILE]).toBeUndefined()
+    expect(seen.moves).toHaveLength(0)
   })
 })

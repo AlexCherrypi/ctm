@@ -753,14 +753,19 @@ async function readConfig($: EngineInterface): Promise<Record<string, any> | nul
   }
 }
 
-// The person's own settings file (the source `user`): <$CLAUDE_CONFIG_DIR or ~/.claude>/settings.json.
-async function userSettingsFile($: EngineInterface): Promise<string | null> {
+// The folder of the person's own files: $CLAUDE_CONFIG_DIR, else ~/.claude.
+async function claudeDir($: EngineInterface): Promise<string | null> {
   const home = await safe(() => $.env.get('HOME'))
   const profile = await safe(() => $.env.get('USERPROFILE'))
   const isWindows = (await safe(() => $.env.get('OS'))) === 'Windows_NT'
   const homeDir = (isWindows ? profile || home : home || profile)?.replace(/[\\/]+$/, '')
   const configDir = (await safe(() => $.env.get('CLAUDE_CONFIG_DIR')))?.replace(/[\\/]+$/, '')
-  const dir = configDir || (homeDir ? `${homeDir}/.claude` : null)
+  return configDir || (homeDir ? `${homeDir}/.claude` : null)
+}
+
+// The person's own settings file (the source `user`): <$CLAUDE_CONFIG_DIR or ~/.claude>/settings.json.
+async function userSettingsFile($: EngineInterface): Promise<string | null> {
+  const dir = await claudeDir($)
   return dir ? `${dir}/settings.json` : null
 }
 
@@ -1094,6 +1099,148 @@ async function refreshWhileWaited($: EngineInterface): Promise<void> {
   if (waitingAgents === 0 && !watchDue(now) && !idleDue(now)) return
   if (now - newestReadingAt() < USAGE_GAP_MS) return
   await refreshLimits($, { join: true })
+}
+
+// ---------------------------------------------------------------- The limits file
+
+// Each reading of the 5-hour and 7-day limits – the host's own, which comes with every model
+// response, or the server's – goes to <$CLAUDE_CONFIG_DIR or ~/.claude>/ctm/limits.json, so
+// other programs on the machine (a status bar, a dashboard) can show the limits of the
+// account signed in without asking the server themselves. The ticker writes it, so at most
+// every IDLE_TICK_MS, once a reading newer than the last one written is at hand.
+// - One file for the machine: every session writes it, and the newest reading wins – a
+//   session leaves the file alone where it already holds a newer one.
+// - Written to a file of the session's own first and then moved over it in one step, so a
+//   reader never sees half a file.
+// - The account goes in by its short name only (see accountLabel): no email, token or ID.
+// - A failure leaves the file as it was and never reaches anything else CTM does.
+
+const LIMITS_FILE = 'ctm/limits.json'
+const LABEL_TTL_MS = 5 * MINUTE // a renamed account shows under its new name after this
+const MOVE_TIMEOUT_MS = 5_000
+
+type FileLimit = { percent: number; resetsAt: string | null }
+// What limits.json holds; README.md describes it for those who read it.
+type LimitsFile = {
+  version: 1
+  account: string | null
+  measuredAt: string
+  source: 'response' | 'server'
+  fiveHour: FileLimit | null
+  sevenDay: FileLimit | null
+  writtenAt: string
+}
+type Reading = { at: number; source: LimitsFile['source']; limits: readonly RateLimit[] }
+
+let limitsFileOn = true // userConfig limitsFile
+let limitsFileAt = Number.NEGATIVE_INFINITY // the newest reading written (or found older than the file's)
+let labelCache: { key: string; label: string | null; at: number } | null = null
+
+// The newest reading at hand for the account CTM knows to be signed in, weighed as
+// limitsNow does: the server's once it is newer than the last response, else the host's
+// own; null where there is none.
+async function newestReading($: EngineInterface): Promise<Reading | null> {
+  const s = serverReading && serverReading.account === (account ?? null) ? serverReading : null
+  const ownCounts = lastResponseAt > Number.NEGATIVE_INFINITY && accountSwitchedAt <= lastResponseAt
+  const server: Reading | null = s ? { at: s.at, source: 'server', limits: s.limits } : null
+  if (server && (!ownCounts || server.at - USAGE_SNAPSHOT_MS > lastResponseAt)) return server
+  if (!ownCounts) return null
+  const own = (await safe(() => $.session.usage()))?.rateLimits ?? []
+  return own.some(l => isLimitKind(l.kind)) ? { at: lastResponseAt, source: 'response', limits: own } : server
+}
+
+function fileLimit(r: Reading, kind: LimitKind): FileLimit | null {
+  const l = r.limits.find(x => x.kind === kind)
+  if (!l || !Number.isFinite(l.percentUsed)) return null
+  const reset = parseTime(l.resetsAt)
+  return { percent: l.percentUsed, resetsAt: reset === null ? null : new Date(reset).toISOString() }
+}
+
+// The account's short name as the account switcher shows it ("laura", "marc-work"): the
+// label in the switcher's file for this account, else the first word of the account's
+// name in lower case, as the switcher names an account it saves. Kept for LABEL_TTL_MS.
+async function accountLabel($: EngineInterface, dir: string, who: Record<string, any>, now: number): Promise<string | null> {
+  const uuid = String(who.accountUuid)
+  const org = typeof who.organizationUuid === 'string' ? who.organizationUuid : ''
+  const key = `${uuid}|${org}`
+  if (labelCache?.key === key && now - labelCache.at < LABEL_TTL_MS) return labelCache.label
+  const label = (await switcherLabel($, dir, uuid, org)) ?? firstName(who.displayName)
+  labelCache = { key, label, at: now }
+  return label
+}
+
+// The label in the account switcher's file for the account (<dir>/account-switcher/accounts/
+// <uuid>[_<org>].json, where the switcher keeps it unless set elsewhere). The file also
+// holds the account's tokens: CTM takes the label and nothing else from it.
+async function switcherLabel($: EngineInterface, dir: string, uuid: string, org: string): Promise<string | null> {
+  const store = `${dir}/account-switcher/accounts`
+  const prefix = uuid.replace(/[^A-Za-z0-9_-]/g, '_')
+  for (const entry of (await safe(() => $.fs.list(store))) ?? []) {
+    if (entry.kind !== 'file' || !entry.name.startsWith(prefix) || !entry.name.endsWith('.json')) continue
+    let label: unknown
+    try {
+      const data = JSON.parse(await $.fs.read(`${store}/${entry.name}`))
+      if (data?.accountUuid !== uuid || (data.organizationUuid ?? '') !== org) continue
+      label = data.label
+    } catch {
+      continue
+    }
+    return typeof label === 'string' && label.trim() ? label.trim().slice(0, 40) : null
+  }
+  return null
+}
+
+function firstName(name: unknown): string | null {
+  const first = typeof name === 'string' ? name.trim().split(/\s+/)[0] : ''
+  return (first ?? '').toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || null
+}
+
+// Moves `from` over `to` in one step (a rename), so a reader finds the old file or the
+// new one, never half of one. True when it did.
+async function moveOver($: EngineInterface, from: string, to: string): Promise<boolean> {
+  const isWindows = (await safe(() => $.env.get('OS'))) === 'Windows_NT'
+  const win = (p: string) => p.replace(/\//g, '\\')
+  const argv = isWindows ? ['cmd', '/d', '/c', 'move', '/y', win(from), win(to)] : ['mv', '-f', from, to]
+  const r = await safe(() => $.process.run(argv, { timeoutMs: MOVE_TIMEOUT_MS }))
+  return r?.exitCode === 0
+}
+
+// Writes the newest reading to the limits file where it is newer than the one there. Run by
+// the ticker; never throws.
+async function writeLimitsFile($: EngineInterface): Promise<void> {
+  if (!limitsFileOn) return
+  try {
+    if (account === undefined) await checkAccount($) // only takes note of it: nothing to compare with yet
+    if (typeof account !== 'string') return
+    const reading = await newestReading($)
+    if (!reading || reading.at <= limitsFileAt) return
+    const dir = await claudeDir($)
+    const who = (await readConfig($))?.oauthAccount
+    // Signed in to another account that CTM has not taken note of yet: the reading may be the old one's.
+    if (!dir || !who || who.accountUuid !== account) return
+    const path = `${dir}/${LIMITS_FILE}`
+    const there = await safe(async () => parseTime(JSON.parse(await $.fs.read(path))?.measuredAt))
+    if (typeof there === 'number' && there >= reading.at) {
+      limitsFileAt = reading.at // another session wrote a newer one
+      return
+    }
+    const now = await $.clock.now()
+    const file: LimitsFile = {
+      version: 1,
+      account: await accountLabel($, dir, who, now),
+      measuredAt: new Date(reading.at).toISOString(),
+      source: reading.source,
+      fiveHour: fileLimit(reading, 'five_hour'),
+      sevenDay: fileLimit(reading, 'seven_day'),
+      writtenAt: new Date(now).toISOString(),
+    }
+    const tag = (await sessionId($)).replace(/[^A-Za-z0-9-]/g, '').slice(0, 12) || 'ctm'
+    const temp = `${path}.${tag}.tmp`
+    await $.fs.write(temp, `${JSON.stringify(file, null, 2)}\n`)
+    if (await moveOver($, temp, path)) limitsFileAt = reading.at
+  } catch {
+    // the next tick tries again
+  }
 }
 
 // ---------------------------------------------------------------- The report
@@ -2134,6 +2281,7 @@ async function tick($: EngineInterface): Promise<void> {
     await idleTick($)
     // The pane's figures move with the readings and the clock.
     if (paneOpened) await refreshPane($)
+    await writeLimitsFile($)
   } catch {
     // the next tick tries again
   } finally {
@@ -2589,6 +2737,9 @@ export const register: Register = (on, options) => {
   configPauseAt = { five_hour: pct(options.fiveHourPauseAt), seven_day: pct(options.sevenDayPauseAt), model: pct(options.modelPauseAt) }
   const fb = String(options.fallbackModel ?? '').trim()
   configFallbackModel = !fb ? DEFAULT_FALLBACK_MODEL : ['off', 'aus', 'none'].includes(fb.toLowerCase()) || !isModelName(fb) ? 'off' : fb
+  limitsFileOn = options.limitsFile !== false
+  limitsFileAt = Number.NEGATIVE_INFINITY
+  labelCache = null
   fallback = null
   fallbackNote = null
   fallbackFailedAt = Number.NEGATIVE_INFINITY

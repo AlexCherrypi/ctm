@@ -255,6 +255,28 @@ describe('reset', () => {
     expect(seen.prompts[0]).toContain(RESUME)
     expect(seen.prompts[0]).toContain('[CTM] Your conversation was compacted')
     expect(seen.prompts[0]).toContain('5-hour limit: 23.5% used · resets ')
+    // prompt.compose did not reach CTM in this world: the message carries the briefing.
+    expect(seen.prompts[0]).toContain('# CTM – Context and Token Manager')
+  })
+
+  test('the message after a reset does not repeat the briefing the system prompt holds', async ($, on) => {
+    const seen = world(on)
+    const clock = mock.clock(on, { now: 1_000_000 })
+    on('turn.complete', () => ({ text: '' }) as never)
+    on('prompt.compose', () => ({ sections: [] }) as never)
+    const composed = await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: [], tools: [], outputStyle: null, traits: [] } as never)
+    expect(JSON.stringify(composed)).toContain('# CTM – Context and Token Manager')
+
+    await $.tool.call({ tool: 'mcp__ctm__reset', mode: 'compact', instructions: INSTRUCTIONS, resumePrompt: RESUME } as never)
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+
+    expect(seen.prompts.length).toBe(1)
+    expect(seen.prompts[0]).toContain('[CTM] Your conversation was compacted')
+    expect(seen.prompts[0]).toContain(`--- Your resume prompt ---\n${RESUME}`)
+    expect(seen.prompts[0]).toMatch(/\n\[CTM · .* · after compact · /)
+    expect(seen.prompts[0]).not.toContain('# CTM – Context and Token Manager')
+    expect(seen.prompts[0]).not.toContain('mcp__ctm__limit_wakeup:')
   })
 
   test('clears through /clear and then enforces the cooldown', async ($, on) => {

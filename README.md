@@ -112,7 +112,14 @@ legend is then in the system prompt as usual.
 - `mcp__ctm__switch_model` `{ model, resumePrompt, reset?, instructions? }` – schedules a model
   switch for the end of the current turn, e.g. to a smaller model for routine work or when the
   limits run high, or to a larger one for a hard problem. Rules:
-  - Runs as `/model <name>`: **for this session only**, never written to your settings.
+  - Runs as `/model <name>`: **for this session only**. In an interactive session Claude Code
+    saves a `/model` switch as your default for new sessions (`"model"` in
+    `~/.claude/settings.json`); CTM puts your previous value back right after its own switch, and
+    the model's message says so. The same holds for `/effort` (`effortLevel`, `modelSettings`).
+  - **No question in between:** with a warm prompt cache Claude Code asks "Switch model? … the
+    full history gets re-read" before a switch. CTM confirms its own switch through a
+    `PreModelSwitch` hook, so the session does not stand still waiting for an answer; a switch you
+    make yourself is asked as always, and a settings hook of yours that blocks or asks keeps its say.
   - `resumePrompt` is required and written as for `reset`; afterwards the model gets it together
     with the model it now runs on.
   - `reset: "compact"` (with `instructions`) or `"clear"` runs that reset **first**, then the

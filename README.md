@@ -27,6 +27,14 @@ Context window: 327k of 1.00M tokens used (33%), Δ +12k · auto-compact at 967k
   requests once the newest reading is 3 minutes old, CTM reads them from the server (see
   [Readings from the server](#readings-from-the-server)). The newest reading counts; a line
   ending in `as of HH:MM` is an older server reading because a newer one failed.
+- **A model's own weekly limit** (e.g. `7-day Fable limit: 36% used, Δ +1 pt · resets Wed 12-02 at
+  07:00 (in 3 d 22 h) · as of 08:57`): where the account has a weekly limit that counts one model
+  only, it gets a line of its own beside the 7-day limit over all models. No model response
+  brings it – only the server names it (`rate_limits.limits[]` of kind `weekly_scoped`, else
+  `model_scoped[]`). So while the model works, CTM reads the server again once its last reading
+  is 10 minutes old, and in between the line says `as of HH:MM`. It has no pause threshold and
+  no wake-up; the model is told that another model or account may still have room when it runs
+  out.
 - **Δ**: one per figure – context in tokens, each limit in points – always for that one window
   only, never a running total. `Δ window reset …` means the limit window reset inside it.
   Nothing is kept across sessions.
@@ -297,7 +305,8 @@ and it costs no tokens; it takes about 3 s and briefly a second `claude` process
   account only when its request went out after the switch and after every request from before
   it had come back: those went out under the old account, and their headers bring its numbers.
   While the model works, every response brings a fresh reading, so the work updates on tool
-  results never wait for the server.
+  results never wait for the server. Only an account with a model's own weekly limit is read
+  while the model works as well – by the ticker, every 10 minutes, never by a hook.
 - **Never at the cost of a hook's time**: a hook never waits for a reading another hook or the
   timer has in flight. Claude Code bounds each hook's own time and counts waiting for someone
   else's process against it; a hook that runs on past its time counts toward a runaway plugin,

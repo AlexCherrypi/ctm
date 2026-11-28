@@ -69,7 +69,9 @@ type Settings = {
 // A rate limit as a block shows it: from the server, or the host's own. asOf: a server
 // reading old enough to say when it was taken.
 type RateLimit = { kind: string; percentUsed: number; resetsAt?: string; asOf?: number }
-type ServerLimit = { kind: LimitKind; percentUsed: number; resetsAt?: string }
+// From the server: the 5-hour and 7-day limit, and each weekly limit of one model's own
+// (kind SCOPED + its name, e.g. "seven_day_scoped:Fable"), which only the server names.
+type ServerLimit = { kind: string; percentUsed: number; resetsAt?: string }
 type ServerReading = { at: number; account: string | null; limits: ServerLimit[] }
 
 const PREFIX = 'mcp__ctm__'
@@ -120,6 +122,8 @@ const CATALOG_TIMEOUT_MS = 20_000
 const CATALOG_TTL_MS = 15 * 60_000
 const USAGE_TIMEOUT_MS = 10_000
 const USAGE_GAP_MS = 3 * 60_000 // a reading this old is taken again from the server
+const SCOPED_GAP_MS = 10 * 60_000 // while the model works: a model's own limit, which no response brings
+const SCOPED = 'seven_day_scoped:'
 const USAGE_DEMAND_GAP_MS = 30_000 // between two the model asks for (status refresh)
 const USAGE_MAX_AGE_MS = 10 * 60_000 // an answer older than this is the engine's cache
 const USAGE_SNAPSHOT_MS = 60_000 // the engine answers get_usage from a snapshot up to this old, as fresh
@@ -208,6 +212,7 @@ const INFO = [
   '- The header gives the current local date and time and the time zone; every later time is in that zone (HH:MM on the same day, otherwise with weekday and date).',
   '- Δ is the change since the previous CTM block you received – the header names when that was – never a running total. "Δ window reset" means the limit window reset in between.',
   '- The 5-hour and 7-day limits are account-wide: their Δ includes every parallel session of the account, not just yours. While you work they come with every model response; while something waits on them (a wake-up, idle updates, a subagent in the wake-up call), and for prompts and status requests once the newest reading is 3 min old, CTM reads them from the server (Claude Code\'s usage meter, no tokens). The newest reading counts; "as of HH:MM" marks an older server reading because a newer one failed.',
+  `- A line such as "7-day Fable limit" is a weekly limit of that model's own, beside the 7-day limit over all models. Only the server names it, no response does: while you work CTM reads it every ${SCOPED_GAP_MS / MINUTE} min, so "as of HH:MM" on it is normal. When it runs out it is that model that stops: another model (${T_SWITCH}) or another account may still have room.`,
   '- When a limit climbs fast or is high, work more economically: fewer parallel subagents, read only what you need, compact earlier.',
   `- ${T_STATUS}: the current block on demand; refresh=true reads the limits anew from the server first (a few seconds, no tokens).`,
   `- ${T_IDLE}: blocks while you are idle as well (each one starts a new turn and costs quota; use sparingly, with maxMinutes).`,
@@ -608,6 +613,7 @@ const LIMIT_NAMES: Record<string, string> = {
 }
 
 function limitName(kind: string): string {
+  if (kind.startsWith(SCOPED)) return `7-day ${kind.slice(SCOPED.length)} limit`
   return LIMIT_NAMES[kind] ?? kind
 }
 
@@ -845,9 +851,29 @@ function parseUsage(stdout: string, now: number): UsageAnswer {
       const reset = parseTime(x.resets_at)
       limits.push({ kind, percentUsed: x.utilization, ...(reset !== null ? { resetsAt: new Date(reset).toISOString() } : {}) })
     }
-    return limits.length > 0 ? { limits } : { error: 'the answer holds no 5-hour or 7-day limit' }
+    if (limits.length === 0) return { error: 'the answer holds no 5-hour or 7-day limit' }
+    return { limits: [...limits, ...scopedLimits(rl)] }
   }
   return { error: 'no answer' }
+}
+
+// The weekly limits that count one model only (e.g. Fable), each beside the 7-day limit
+// with a percentage of its own: rate_limits.limits[] names them as { kind: 'weekly_scoped',
+// percent, resets_at, scope: { model: { display_name } } }, rate_limits.model_scoped[] as
+// { display_name, utilization, resets_at } – read where limits[] names none.
+function scopedLimits(rl: Record<string, any>): ServerLimit[] {
+  const out: ServerLimit[] = []
+  const add = (name: unknown, percent: unknown, resetsAt: unknown) => {
+    const n = typeof name === 'string' ? name.replace(/\s+/g, ' ').trim().slice(0, 40) : ''
+    if (!n || typeof percent !== 'number' || !Number.isFinite(percent) || out.some(l => l.kind === SCOPED + n)) return
+    const reset = parseTime(resetsAt)
+    out.push({ kind: SCOPED + n, percentUsed: percent, ...(reset !== null ? { resetsAt: new Date(reset).toISOString() } : {}) })
+  }
+  for (const l of Array.isArray(rl.limits) ? rl.limits : []) {
+    if (l?.kind === 'weekly_scoped') add(l.scope?.model?.display_name, l.percent, l.resets_at)
+  }
+  if (out.length === 0) for (const m of Array.isArray(rl.model_scoped) ? rl.model_scoped : []) add(m?.display_name, m?.utilization, m?.resets_at)
+  return out
 }
 
 // Takes a server reading unless one was tried too recently or a failure holds it back;
@@ -938,11 +964,21 @@ async function refreshForBlock($: EngineInterface): Promise<void> {
   await refreshLimits($)
 }
 
+// A model's own limit comes with no response, only with a server reading: while the model
+// works (a response within SCOPED_GAP_MS) and the account has one, the ticker reads the
+// server again once its last reading is SCOPED_GAP_MS old; in between the line says "as of".
+function scopedDue(now: number): boolean {
+  const s = serverReading
+  if (!s || s.account !== (account ?? null) || !s.limits.some(l => l.kind.startsWith(SCOPED))) return false
+  return now - lastResponseAt < SCOPED_GAP_MS && now - s.at >= SCOPED_GAP_MS
+}
+
 // The ticker's server reading: for what waits on the limits – a wake-up check or an idle
 // update about to run, a subagent inside limit_wakeup – once the newest reading at hand
 // is USAGE_GAP_MS old. While the model works, every response brings the host's own anyway.
 async function refreshWhileWaited($: EngineInterface): Promise<void> {
   const now = await $.clock.now()
+  if (scopedDue(now)) return refreshLimits($, { join: true })
   if (waitingAgents === 0 && !watchDue(now) && !idleDue(now)) return
   if (now - newestReadingAt() < USAGE_GAP_MS) return
   await refreshLimits($, { join: true })

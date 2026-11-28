@@ -1830,6 +1830,59 @@ describe('server readings', () => {
     expect(seen.usageFetches.length).toBe(1)
   })
 
+  test('past modelPauseAt the block asks to carry on with another model – only on that model', { options: { timeZone: 'UTC' } }, async ($, on) => {
+    const seen = world(on)
+    mock.store(on, { settings: { compactThreshold: 'off', pauseAt: { model: 90 } } })
+    mock.clock(on, { now: NINE })
+    seen.server.current = withFable(92)
+    const onOpus = await status($) // the session runs on Opus: Fable's limit does not hold it back
+    expect(onOpus).toContain('7-day Fable limit: 92% used')
+    expect(onOpus).not.toContain('⚑')
+    seen.model.current = 'claude-fable-5-2'
+    const r = await status($)
+    expect(r).toMatch(/⚑ 7-day Fable limit at 92% ≥ your pause threshold 90%: this is the weekly limit of the model you run on \(the window resets Mon 10-12 at 09:00\)/)
+    expect(r).toContain('carry on with another model (mcp__ctm__models lists them, mcp__ctm__switch_model switches')
+    expect(r).toContain('call mcp__ctm__limit_wakeup (limit "model")')
+    expect(r).not.toContain('account-switcher') // not installed here
+    expect(String((await $.tool.call({ tool: 'mcp__ctm__status', agentId: 'sub-1' } as never)).result)).not.toContain('⚑') // main agent only
+  })
+
+  test('from 97% of the model\'s own limit the block asks with no threshold set; the settings name it', async ($, on) => {
+    const seen = world(on)
+    mock.store(on, { settings: { compactThreshold: 'off' } })
+    mock.clock(on, { now: NINE })
+    seen.model.current = 'claude-fable-5-2'
+    seen.server.current = withFable(100)
+    expect(await status($)).toMatch(/⚑ 7-day Fable limit at 100% ≥ the built-in safety threshold 97%/)
+    const r = String((await $.tool.call({ tool: 'mcp__ctm__settings', modelPauseAt: 85 } as never)).result)
+    expect(r).toContain('- modelPauseAt: 85%')
+    expect(r).toMatch(/⚑ 7-day Fable limit at 100% ≥ your pause threshold 85%/)
+  })
+
+  test('limit_wakeup "model" waits for the limit of the model the session runs on', { options: { timeZone: 'UTC' } }, async ($, on) => {
+    const seen = world(on)
+    mock.store(on, { settings: { compactThreshold: 'off', intervalMinutes: 60, pauseAt: { model: 90 } } })
+    const clock = mock.clock(on, { now: NINE })
+    const week = (percent: number, resets_at: string) => meter(30, { limits: [{ kind: 'session' }, { kind: 'weekly_all' }, { ...fable(percent), resets_at }] })
+    await start($, on)
+    seen.server.current = week(95, '2026-10-08T12:00:00.000Z')
+    const onOpus = await $.tool.call({ tool: 'mcp__ctm__limit_wakeup', limit: 'model' } as never)
+    expect(onOpus.deny).toMatch(/no weekly limit of its own for the model you run on \(claude-opus-5-5\)/)
+    seen.model.current = 'claude-fable-5-2'
+    expect((await $.tool.call({ tool: 'mcp__ctm__limit_wakeup', limit: 'model', agentId: 'sub-1' } as never)).result).toMatch(/only the main agent/)
+    const r = await $.tool.call({ tool: 'mcp__ctm__limit_wakeup', limit: 'model', note: 'Back on Fable.' } as never)
+    expect(String(r.result)).toContain('wake-up armed')
+    expect(await status($)).toMatch(/7-day Fable limit is past your pause threshold 90%; wake-up armed for below 90%/)
+    await clock.advance(2 * 60 * 60_000) // 11:00
+    expect(seen.prompts).toHaveLength(0)
+    seen.server.current = week(0, '2026-10-15T12:00:00.000Z')
+    await clock.advance(61 * 60_000) // past 12:00, its reset
+    expect(seen.prompts).toHaveLength(1)
+    expect(seen.prompts[0]).toMatch(/Limit wake-up: the 7-day Fable limit is below 90% again/)
+    expect(seen.prompts[0]).toContain('Back on Fable.')
+    expect(String((await $.tool.call({ tool: 'mcp__ctm__limit_wakeup', limit: 'model', cancel: true } as never)).result)).toContain('no wake-up was armed')
+  })
+
   test('after /login to another account: fresh numbers for it, no deltas against the old one', async ($, on) => {
     const seen = world(on)
     const who = { current: 'acct-1' }

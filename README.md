@@ -32,9 +32,8 @@ Context window: 327k of 1.00M tokens used (33%), Δ +12k · auto-compact at 967k
   only, it gets a line of its own beside the 7-day limit over all models. No model response
   brings it – only the server names it (`rate_limits.limits[]` of kind `weekly_scoped`, else
   `model_scoped[]`). So while the model works, CTM reads the server again once its last reading
-  is 10 minutes old, and in between the line says `as of HH:MM`. It has no pause threshold and
-  no wake-up; the model is told that another model or account may still have room when it runs
-  out.
+  is 10 minutes old, and in between the line says `as of HH:MM`. It has a pause threshold of
+  its own, `modelPauseAt` (see [Thresholds and wake-ups](#thresholds-and-wake-ups)).
 - **Δ**: one per figure – context in tokens, each limit in points – always for that one window
   only, never a running total. `Δ window reset …` means the limit window reset inside it.
   Nothing is kept across sessions.
@@ -75,7 +74,7 @@ legend is then in the system prompt as usual.
   limits is 3 minutes old it reads them anew from the server first, and `refresh: true` does so at
   once (a few seconds, no tokens; at most every 30 s).
 - `mcp__ctm__idle_updates` `{ enabled, maxMinutes? }` – idle updates on/off for this session.
-- `mcp__ctm__settings` `{ intervalMinutes?, compactThreshold?, fiveHourPauseAt?, sevenDayPauseAt? }` –
+- `mcp__ctm__settings` `{ intervalMinutes?, compactThreshold?, fiveHourPauseAt?, sevenDayPauseAt?, modelPauseAt? }` –
   shows (no arguments) or changes the settings; `null` puts one back to its default. From a
   subagent it sets only that subagent's own `fiveHourPauseAt` / `sevenDayPauseAt`.
 - `mcp__ctm__limit_wakeup` `{ limit, belowPercent?, note?, cancel? }` – arms a wake-up for when the
@@ -201,6 +200,14 @@ settings, or arms or fires a limit wake-up.
   limit and **97%** of the 7-day limit the blocks ask the model to pause, even if no pause
   threshold is set – and even if yours is higher. The line says it is this built-in fallback. If
   your own pause threshold is passed, its line is shown instead (one line per limit).
+- **The model's own weekly limit** (`modelPauseAt`, in percent; off by default): where the account
+  has a weekly limit for the model the session runs on (e.g. the `7-day Fable limit` in a session
+  on Fable), this threshold counts for it – and a built-in **97%** always does. Past it only that
+  model runs out, so the line asks the model to carry on with another model
+  (`mcp__ctm__switch_model`) or, with the account switcher installed, on another account whose
+  limit for the model has room; only if neither is possible, to pause and arm
+  `mcp__ctm__limit_wakeup` with `limit: "model"`. Another model's limit never holds the session
+  back, and subagents get the line but no request (their model may be another one).
 - **Limit wake-up**: while the model is idle, CTM checks every `intervalMinutes` whether the limit
   is back below the mark – because its window reset, or because it dropped – and then wakes the
   model with a message (plus its own note). The model can also arm one on its own, e.g. "wake me
@@ -246,6 +253,7 @@ take precedence over the options below.
 /ctm compact 300k             compact threshold (also 30%, off, default)
 /ctm pause5h 80               pause at 80% of the 5-hour limit (also off, default)
 /ctm pause7d 90               pause at 90% of the 7-day limit
+/ctm pausemodel 90            at 90% of the weekly limit of the model the session runs on (e.g. Fable's)
 ```
 
 The model is told when you change them.
@@ -258,6 +266,7 @@ The model is told when you change them.
 | `compactThreshold` | 350k | `300k`, `30%`, `off`; empty = unset (the model is nudged to ask you) |
 | `fiveHourPauseAt` | 0 | Pause threshold for the 5-hour limit in percent, 0 = off |
 | `sevenDayPauseAt` | 0 | Pause threshold for the 7-day limit in percent, 0 = off |
+| `modelPauseAt` | 0 | Pause threshold for the weekly limit of the model the session runs on (e.g. Fable's), in percent, 0 = off |
 | `resetCooldownMinutes` | 10 | Minimum time between two compact/clear/model switches (one shared gap), 0 = none |
 | `effortCooldownMinutes` | 10 | Minimum time between two effort changes, and between two Ultracode changes (each timed on its own), independent of the one above, 0 = none |
 | `attachToPrompts` | true | Attach the figures to your own prompts |

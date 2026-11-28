@@ -1756,6 +1756,80 @@ describe('server readings', () => {
     expect(r).not.toContain('as of')
   })
 
+  // A weekly limit of one model's own, as the meter names it beside the 7-day limit.
+  const fable = (percent: number) => ({ kind: 'weekly_scoped', group: 'weekly', percent, resets_at: '2026-10-12T09:00:00.000Z', scope: { model: { display_name: 'Fable', id: null }, surface: null } })
+  const withFable = (percent: number) => meter(30, { limits: [{ kind: 'session' }, { kind: 'weekly_all' }, fable(percent)] })
+
+  test('a model\'s own weekly limit gets a line of its own, with its delta', { options: { timeZone: 'UTC' } }, async ($, on) => {
+    const seen = world(on)
+    const clock = mock.clock(on, { now: NINE })
+    seen.server.current = withFable(36)
+    const r = await status($)
+    expect(r).toContain('7-day limit: 41.2% used')
+    expect(r).toMatch(/\n7-day Fable limit: 36% used · resets Mon 10-12 at 09:00 \(in 4 d 0 h\)$/)
+    seen.server.current = withFable(37.5)
+    await clock.advance(4 * 60_000)
+    expect(await status($)).toMatch(/\n7-day Fable limit: 37\.5% used, Δ \+1\.5 pts · resets Mon 10-12 at 09:00 \(in 3 d 23 h\)$/)
+  })
+
+  test('where limits[] names no model, model_scoped[] is read; a model without a number is left out', async ($, on) => {
+    const seen = world(on)
+    mock.clock(on, { now: NINE })
+    seen.server.current = meter(30, {
+      model_scoped: [
+        { display_name: 'Fable', utilization: 12, resets_at: '2026-10-12T09:00:00.000Z' },
+        { display_name: 'Opus', utilization: null, resets_at: null },
+      ],
+    })
+    const r = await status($)
+    expect(r).toContain('7-day Fable limit: 12% used')
+    expect(r).not.toContain('Opus')
+  })
+
+  test('while the model works a model\'s own limit is read every 10 minutes, and says "as of" in between', { options: { timeZone: 'UTC' } }, async ($, on) => {
+    const seen = world(on)
+    on('turn.step', async function* (_$, e) {
+      return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [] } as never
+    })
+    const clock = mock.clock(on, { now: NINE })
+    let step = 0
+    const respond = async () => {
+      for await (const _ of $.turn.step({ turnId: 't1', index: step++, model: 'claude-opus-5-5', messageCount: 1 } as never)) void _
+    }
+    await start($, on)
+    seen.server.current = withFable(36)
+    expect(await status($)).toContain('7-day Fable limit: 36% used')
+    await respond() // 09:00
+    seen.server.current = withFable(38)
+    await clock.advance(5 * 60_000)
+    await respond() // 09:05: the responses bring the 5-hour and 7-day limit, not the model's own
+    const between = await status($)
+    expect(between).toMatch(/\n7-day Fable limit: 36% used, Δ ±0 · resets [^\n]+ · as of 09:00$/)
+    expect(between).toMatch(/\n5-hour limit: 23\.5% used[^\n]*\(in [^\n]+\)\n/) // the response's, no "as of"
+    expect(seen.usageFetches.length).toBe(1)
+    await clock.advance(5 * 60_000) // 09:10: the server reading is 10 min old, the model still at work
+    expect(seen.usageFetches.length).toBe(2)
+    expect(await status($)).toMatch(/\n7-day Fable limit: 38% used, Δ \+2 pts · resets [^\n]+\)$/)
+    await clock.advance(30 * 60_000) // no response any more: nothing is read for an idle session
+    expect(seen.usageFetches.length).toBe(2)
+  })
+
+  test('an account without a model\'s own limit is not read while the model works', async ($, on) => {
+    const seen = world(on)
+    on('turn.step', async function* (_$, e) {
+      return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [] } as never
+    })
+    const clock = mock.clock(on, { now: NINE })
+    await start($, on)
+    seen.server.current = meter(30)
+    await status($)
+    for (let i = 0; i < 6; i++) {
+      for await (const _ of $.turn.step({ turnId: 't1', index: i, model: 'claude-opus-5-5', messageCount: 1 } as never)) void _
+      await clock.advance(5 * 60_000)
+    }
+    expect(seen.usageFetches.length).toBe(1)
+  })
+
   test('after /login to another account: fresh numbers for it, no deltas against the old one', async ($, on) => {
     const seen = world(on)
     const who = { current: 'acct-1' }

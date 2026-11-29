@@ -1,6 +1,6 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
-import type { Fallback, IdleWatch, KeptBriefing, KeptFallback, KeptIdleUpdates, KeptWakeups, LimitKind, LimitWatch, PaneBar, PaneSetting, PaneSettingKey, PaneView } from '../types'
+import type { Fallback, IdleWatch, KeptBriefing, KeptFallback, KeptIdleUpdates, KeptOwnSwitch, KeptWakeups, LimitKind, LimitWatch, OwnSwitchSeen, PaneBar, PaneSetting, PaneSettingKey, PaneView } from '../types'
 
 // CTM – Context and Token Manager
 //
@@ -138,6 +138,20 @@ const USAGE_BACKOFF_MS = 5 * 60_000 // after a failed reading, doubling each tim
 const USAGE_BACKOFF_MAX_MS = 60 * 60_000
 
 const MINUTE = 60_000
+// CTM's own /model while it runs. How long its mark in $.state holds for a fresh copy of
+// the module; when the watch first looks for the engine's "Switch model?" question, how
+// often after that (less often once the command has waited a minute: it may only be
+// queued behind a turn), how often it presses Enter at most, and from when it tells the
+// person where it cannot answer itself.
+const OWN_SWITCH_HOLDS_MS = 30 * MINUTE
+const SWITCH_LOOK_FIRST_MS = 3_000
+const SWITCH_LOOK_EVERY_MS = 2_000
+const SWITCH_LOOK_SLOW_AFTER_MS = MINUTE
+const SWITCH_LOOK_SLOW_MS = 15_000
+const SWITCH_CONFIRMS_MAX = 2
+const SWITCH_TELL_AFTER_MS = 20_000
+const SWITCH_NOTICE = 'ctm-switch-model'
+const TMUX_TIMEOUT_MS = 5_000
 
 const lastSent = new Map<string, number>() // recipient ('main' | agentId) -> last delivery
 const previousReport = new Map<string, Snapshot>() // recipient -> snapshot of its last report
@@ -190,6 +204,7 @@ let accountSwitchedAt = Number.NEGATIVE_INFINITY
 let interactive = false // a person is at the prompt (session.start says)
 let configPath: string | null | undefined // the engine's global config; undefined = not looked for yet
 let ownSwitch: string | null = null // the model CTM's own /model asks for, while that command runs
+let ownSwitchSeen: OwnSwitchSeen | null = null // what the PreModelSwitch hook saw of it
 let stepsOut = new Map<object, number>() // the model requests out now, each with when it went out
 let oldStepBackAt = Number.NEGATIVE_INFINITY // when the last one sent before the account switch came back
 let switcher: { at: number; present: boolean } | null = null // whether the account switcher's tools are there
@@ -1466,16 +1481,162 @@ async function checkModel($: EngineInterface, model: string, options: string[]):
   }
 }
 
+// CTM's own /model as $.state keeps it for this session, while it is fresh; null: none
+// runs. A reload of the mod, or a hooks worker the engine replaces, starts the module
+// over: the copy that answers PreModelSwitch need not be the one that asked for the switch.
+async function keptOwnSwitch($: EngineInterface): Promise<KeptOwnSwitch | null> {
+  const kept = (await safe(() => $.state.get(OWN_SWITCH)))?.value as Partial<KeptOwnSwitch> | undefined
+  if (!kept || typeof kept.model !== 'string' || typeof kept.at !== 'number') return null
+  const session = await sessionId($)
+  if (kept.session !== session) return null
+  const age = ((await safe(() => $.clock.now())) ?? Number.POSITIVE_INFINITY) - kept.at
+  if (!(age >= 0 && age <= OWN_SWITCH_HOLDS_MS)) return null
+  return { session, model: kept.model, at: kept.at, seen: (kept.seen as OwnSwitchSeen | null | undefined) ?? null }
+}
+
+async function saveOwnSwitch($: EngineInterface, model: string | null, at: number): Promise<void> {
+  const kept: KeptOwnSwitch = { session: await sessionId($), model, at, seen: null }
+  await safe(() => $.state.set(OWN_SWITCH, kept))
+}
+
+// Is this PreModelSwitch the switch CTM asked for? The engine names what was asked for
+// as typed (requested_model, an alias in lower case) – or what it put in its place – and
+// the id it resolved it to (to_model).
+function isOwnSwitch(asked: string, e: { requested_model?: string | null; to_model?: string }): boolean {
+  const want = asked.trim().toLowerCase()
+  const requested = (e.requested_model ?? '').trim().toLowerCase()
+  const to = (e.to_model ?? '').trim().toLowerCase()
+  if (!want) return false
+  if (requested === want || to === want) return true
+  const alias = want.replace(/\[\w+\]$/, '')
+  return alias !== '' && (requested.replace(/\[\w+\]$/, '') === alias || to.includes(alias))
+}
+
+// What the hook saw of CTM's own switch, for the note when the engine asked the person
+// all the same. The engine raises the hook once per pair of models it weighs (the
+// current permission mode's and plan mode's): the first answer that is not "allow" stays.
+async function sawOwnSwitch($: EngineInterface, seen: OwnSwitchSeen): Promise<void> {
+  const keep = (was: OwnSwitchSeen | null) => (was && was.answer !== 'allow' ? was : seen)
+  if (ownSwitch !== null) {
+    ownSwitchSeen = keep(ownSwitchSeen)
+    return
+  }
+  const kept = await keptOwnSwitch($) // a fresh copy of the module answers: the asking copy reads it there
+  if (kept) await safe(() => $.state.set(OWN_SWITCH, { ...kept, seen: keep(kept.seen) }))
+}
+
+// The tmux pane this session is drawn in; null outside tmux, or with nobody at the
+// prompt (such a session inherits the variables of whatever started it).
+async function ownPane($: EngineInterface): Promise<string | null> {
+  if (!interactive) return null
+  const pane = (await safe(() => $.env.get('TMUX_PANE'))) ?? ''
+  return /^%\d+$/.test(pane) && (await safe(() => $.env.get('TMUX'))) ? pane : null
+}
+
+// The engine's "Switch model?" question about a warm prompt cache, exactly as it stands
+// at the end of the screen with the cursor on Yes. Not the one a PreModelSwitch hook
+// asked for ("A PreModelSwitch hook asked you to confirm"): that one is the person's.
+const SWITCH_QUESTION =
+  /^Your next response will be slower and use more tokens This conversation is cached for the current model\. Switching to .+ means the full history gets re-read\. ❯ 1\. Yes, switch to .+ 2\. No, go back(?: Enter to confirm · Esc to cancel)?$/
+
+function isSwitchQuestion(screen: string): boolean {
+  const lines = screen.split('\n').map(line => line.trim()).filter(Boolean)
+  const head = lines.lastIndexOf('Switch model?')
+  return head >= 0 && SWITCH_QUESTION.test(lines.slice(head + 1).join(' ').replace(/\s+/g, ' '))
+}
+
+type SwitchWatch = {
+  stop: () => void
+  isAsked: boolean // the question stood on the screen
+  confirms: number // how often CTM pressed Enter on it
+  isTold: boolean // the person was told the switch waits
+}
+
+// Watches CTM's own /model while it runs. The PreModelSwitch hook confirms the switch,
+// so the engine should not ask; where it asks all the same, nobody may be there to
+// answer and the session stands still. No engine call answers that question, so:
+// in tmux – the last resort, and the only place CTM can press a key – it looks at its
+// own pane and presses Enter when exactly that question is open; anywhere else, and
+// where that did not help, it tells the person (a toast and a notification).
+function watchOwnSwitch($: EngineInterface, model: string, startedAt: number): SwitchWatch {
+  let timer: { cancel: () => void } | null = null
+  let stopped = false
+  const watch: SwitchWatch = {
+    stop: () => {
+      stopped = true
+      timer?.cancel()
+      timer = null
+      if (watch.isTold) void safe(() => $.ui.cancelNotify(SWITCH_NOTICE))
+    },
+    isAsked: false,
+    confirms: 0,
+    isTold: false,
+  }
+  const look = async (): Promise<void> => {
+    timer = null
+    if (stopped) return
+    const waited = ((await safe(() => $.clock.now())) ?? startedAt) - startedAt
+    const pane = await ownPane($)
+    let isOpen: boolean | null = null // null: CTM cannot look
+    if (pane) {
+      const shot = await safe(() => $.process.run(['tmux', 'capture-pane', '-p', '-t', pane], { timeoutMs: TMUX_TIMEOUT_MS }))
+      if (shot?.exitCode === 0) isOpen = isSwitchQuestion(shot.stdout)
+    }
+    if (stopped) return
+    if (isOpen) watch.isAsked = true
+    if (isOpen && pane && watch.confirms < SWITCH_CONFIRMS_MAX) {
+      const key = await safe(() => $.process.run(['tmux', 'send-keys', '-t', pane, 'Enter'], { timeoutMs: TMUX_TIMEOUT_MS }))
+      if (key?.exitCode === 0) watch.confirms += 1
+    } else if (!watch.isTold && waited >= SWITCH_TELL_AFTER_MS && (isOpen || (isOpen === null && !busy))) {
+      // Open and Enter did not close it, or nothing to look at: while a turn runs the command is only queued.
+      watch.isTold = true
+      const text = `CTM: the switch to ${model} has waited ${Math.round(waited / 1000)} s – if "Switch model?" is open, press Enter to confirm it`
+      toast($, text)
+      void safe(() => $.ui.notify(text, { title: 'CTM', key: SWITCH_NOTICE }))
+    }
+    if (stopped || (watch.isTold && (!pane || watch.confirms >= SWITCH_CONFIRMS_MAX))) return
+    timer = $.clock.after(waited >= SWITCH_LOOK_SLOW_AFTER_MS ? SWITCH_LOOK_SLOW_MS : SWITCH_LOOK_EVERY_MS, () => void look())
+  }
+  timer = $.clock.after(SWITCH_LOOK_FIRST_MS, () => void look())
+  return watch
+}
+
+// One more sentence for the note where the engine asked "Switch model?" all the same:
+// how it got answered, and what CTM's hook saw – what a report of it needs.
+function askedNote(watch: SwitchWatch, seen: OwnSwitchSeen | null, waitedMs: number): string {
+  if (!watch.isAsked && !watch.isTold) return ''
+  const seconds = Math.round(waitedMs / 1000)
+  const what = watch.isAsked
+    ? `The engine asked "Switch model?" all the same; ${watch.confirms > 0 ? `CTM pressed Enter on it through tmux, and the switch took ${seconds} s` : `it waited ${seconds} s for a person`}.`
+    : `The switch waited ${seconds} s, most likely at the engine's "Switch model?" question, until a person answered it.`
+  const names = seen ? `requested_model ${JSON.stringify(seen.requested)}, to_model "${seen.to}", source ${seen.source}` : ''
+  const why =
+    seen === null
+      ? 'the engine did not call CTM\'s PreModelSwitch hook for it'
+      : seen.answer === 'allow'
+        ? `CTM's PreModelSwitch hook allowed it (${names})`
+        : seen.answer === 'beneath'
+          ? `a hook beneath CTM's asked or blocked (${names})`
+          : `CTM's PreModelSwitch hook did not take it for its own (${names})`
+  return ` ${what} What CTM saw: ${why}. Tell the person – it is worth a report with this note.`
+}
+
 // Switches through /model <name> – for this session only – and checks the outcome: the
 // command answers "Set model to …" on success, and a name it does not know or a policy
 // refusal leaves the model as it was. While it runs, the classic.PreModelSwitch hook
 // confirms this switch, so the engine's "Switch model?" question (a warm prompt cache)
-// does not wait for a person; where the engine saves the model as the default for new
-// sessions, keepUserDefaults puts the person's own default back.
+// does not wait for a person, and watchOwnSwitch stands by where it comes all the same;
+// where the engine saves the model as the default for new sessions, keepUserDefaults
+// puts the person's own default back.
 async function switchModel($: EngineInterface, model: string): Promise<{ ok: boolean; note: string }> {
   const before = (await safe(() => $.session.model())) ?? null
+  const ran: { watch: SwitchWatch | null; seen: OwnSwitchSeen | null; ms: number } = { watch: null, seen: null, ms: 0 }
   const { result: text, restored } = await keepUserDefaults($, ['model'], async () => {
+    const startedAt = (await safe(() => $.clock.now())) ?? 0
     ownSwitch = model
+    ownSwitchSeen = null
+    await saveOwnSwitch($, model, startedAt)
+    ran.watch = watchOwnSwitch($, model, startedAt)
     try {
       const r = await $.command.run({ command: 'model', args: model })
       refusedBy(r)
@@ -1483,15 +1644,21 @@ async function switchModel($: EngineInterface, model: string): Promise<{ ok: boo
     } catch (err) {
       return errorText(err)
     } finally {
+      ran.watch.stop()
+      ran.seen = ownSwitchSeen ?? (await keptOwnSwitch($))?.seen ?? null
+      ran.ms = ((await safe(() => $.clock.now())) ?? startedAt) - startedAt
       ownSwitch = null
+      ownSwitchSeen = null
+      await saveOwnSwitch($, null, 0)
     }
   })
   const after = (await safe(() => $.session.model())) ?? null
   const ok = /^set model to\b/i.test(text) || (before !== null && after !== null && after !== before)
+  const asked = ran.watch ? askedNote(ran.watch, ran.seen, ran.ms) : ''
   if (ok) {
     return {
       ok,
-      note: `[CTM] Your model was switched as you scheduled: now ${after ?? model}${before && before !== after ? ` (was ${before})` : ''}.${keptDefaultsNote(restored)}`,
+      note: `[CTM] Your model was switched as you scheduled: now ${after ?? model}${before && before !== after ? ` (was ${before})` : ''}.${keptDefaultsNote(restored)}${asked}`,
     }
   }
   return {
@@ -1499,7 +1666,7 @@ async function switchModel($: EngineInterface, model: string): Promise<{ ok: boo
     note:
       `[CTM] The switch to model "${model}" you scheduled failed. Command: /model ${model} – the engine answered: ` +
       `${text ? `"${text}"` : 'nothing'}. You are still on ${after ?? before ?? 'the previous model'}. ` +
-      `See ${T_MODELS} for what is available.`,
+      `See ${T_MODELS} for what is available.${asked}`,
   }
 }
 
@@ -2171,6 +2338,7 @@ const WAKEUPS = { plugin: 'ctm', key: 'wakeups' } as const
 const IDLE_UPDATES = { plugin: 'ctm', key: 'idleUpdates' } as const
 const BRIEFING = { plugin: 'ctm', key: 'briefing' } as const
 const FALLBACK = { plugin: 'ctm', key: 'fallback' } as const
+const OWN_SWITCH = { plugin: 'ctm', key: 'ownSwitch' } as const
 
 async function sessionId($: EngineInterface): Promise<string> {
   return (await safe(() => $.session.id())) ?? ''
@@ -2623,6 +2791,7 @@ export const register: Register = (on, options) => {
   interactive = false
   configPath = undefined
   ownSwitch = null
+  ownSwitchSeen = null
   stepsOut = new Map()
   oldStepBackAt = Number.NEGATIVE_INFINITY
   switcher = null
@@ -2962,10 +3131,19 @@ export const register: Register = (on, options) => {
   // re-read" with nobody there to answer. Only CTM's own /model while it runs; a settings
   // hook beneath that blocks or asks keeps its say.
   on('classic.PreModelSwitch', async ($, e, next) => {
-    const asked = ownSwitch
-    if (asked === null || e.source !== 'command' || (e.requested_model ?? '').toLowerCase() !== asked.toLowerCase()) return next(e)
+    const asked = ownSwitch ?? (await keptOwnSwitch($))?.model ?? null
+    if (asked === null) return next(e)
+    const seen = { requested: e.requested_model ?? null, to: e.to_model, source: e.source }
+    if (e.source !== 'command' || !isOwnSwitch(asked, e)) {
+      await sawOwnSwitch($, { ...seen, answer: 'other' })
+      return next(e)
+    }
     const r = await next(e)
-    if (r.block !== undefined || r.permissionDecision === 'deny' || r.permissionDecision === 'ask') return r
+    if (r.block !== undefined || r.permissionDecision === 'deny' || r.permissionDecision === 'ask') {
+      await sawOwnSwitch($, { ...seen, answer: 'beneath' })
+      return r
+    }
+    await sawOwnSwitch($, { ...seen, answer: 'allow' })
     return { ...r, permissionDecision: 'allow', permissionDecisionReason: 'CTM: the model scheduled this switch itself (switch_model)' }
   })
 

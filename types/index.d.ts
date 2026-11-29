@@ -25,6 +25,12 @@ export type KeptBriefing = { session: string; composed: boolean }
 // at: when CTM switched (ms).
 export type Fallback = { from: string; to: string; kind: string; mark: number; resetsAt: number | null; at: number }
 export type KeptFallback = { session: string; fallback: Fallback | null }
+// CTM's own /model while it runs (model; null: none runs), kept so the PreModelSwitch hook
+// of a fresh copy of the module still knows the switch is CTM's. at: when CTM asked (ms).
+// seen: what the hook saw of it – it allowed the switch, it took the switch for another
+// one ('other'), or a hook beneath asked or blocked ('beneath'); null: the hook was not called.
+export type OwnSwitchSeen = { requested: string | null; to: string; source: string; answer: 'allow' | 'other' | 'beneath' }
+export type KeptOwnSwitch = { session: string; model: string | null; at: number; seen: OwnSwitchSeen | null }
 
 // The /ctm pane: one bar for the context and one per limit, then the settings.
 export type PaneTone = 'ok' | 'high' | 'full'
@@ -72,6 +78,7 @@ declare module 'claude-code' {
       idleUpdates: KeptIdleUpdates
       briefing: KeptBriefing
       fallback: KeptFallback
+      ownSwitch: KeptOwnSwitch
       pane: Shaped<PaneView>
     }
   }

@@ -78,6 +78,12 @@ type WorldOpts = {
   savesDefaultIn?: { path: string; files: Record<string, string> }
   // Runs while /model runs, before it answers: where the engine raises PreModelSwitch.
   duringModel?: () => Promise<void>
+  // What `tmux capture-pane` shows of the session's own pane.
+  screen?: () => string
+  // The terminal tmux names for the pane, and the one the session's process has
+  // (null: it cannot be told). Left out, they are the same terminal.
+  paneTty?: string
+  ownTty?: string | null
 }
 
 function world(on: On, initial: Usage = USAGE, opts: WorldOpts = {}) {
@@ -92,6 +98,11 @@ function world(on: On, initial: Usage = USAGE, opts: WorldOpts = {}) {
     model,
     checks: [] as string[],
     spawns: [] as string[][],
+    tmux: [] as string[][],
+    // The questions whose terminal a pane is, and whose this process is.
+    paneChecks: [] as string[][],
+    toasts: [] as string[],
+    notices: [] as string[],
     // What the usage meter answers (its rate_limits); undefined: the call fails.
     server: { current: undefined as unknown },
     usageFetches: [] as { argv: string[]; init: { stdin?: string; env?: Record<string, string> } }[],
@@ -108,6 +119,18 @@ function world(on: On, initial: Usage = USAGE, opts: WorldOpts = {}) {
       return {
         value: answer === undefined ? { exitCode: 1, stdout: '', stderr: 'failed' } : { exitCode: 0, stdout: usageStdout(answer), stderr: '' },
       } as never
+    }
+    if (argv[0] === 'tmux' && argv[1] === 'display-message') {
+      seen.paneChecks.push(argv)
+      return { value: { exitCode: 0, stdout: `${opts.paneTty ?? '/dev/ttys007'}\n`, stderr: '' } } as never
+    }
+    if (argv[0] === 'sh' && argv[2]?.includes('ps -o ppid=')) {
+      const tty = opts.ownTty === undefined ? 'ttys007' : opts.ownTty
+      return { value: { exitCode: tty === null ? 1 : 0, stdout: tty === null ? '' : `${tty}   \n`, stderr: '' } } as never
+    }
+    if (argv[0] === 'tmux') {
+      seen.tmux.push(argv)
+      return { value: { exitCode: 0, stdout: argv[1] === 'capture-pane' ? (opts.screen?.() ?? '') : '', stderr: '' } } as never
     }
     seen.spawns.push(argv)
     return { value: { exitCode: opts.catalog ? 0 : 1, stdout: opts.catalog ? INIT_STDOUT : '', stderr: '' } } as never
@@ -206,7 +229,15 @@ function world(on: On, initial: Usage = USAGE, opts: WorldOpts = {}) {
     return { text: e.text, context: e.context }
   })
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }) as never)
-  on('ui.toast', () => ({ value: undefined }) as never)
+  on('ui.toast', (_$, e) => {
+    seen.toasts.push((e as unknown as { text: string }).text)
+    return { value: undefined } as never
+  })
+  on('ui.notify', (_$, e) => {
+    seen.notices.push((e as unknown as { text: string }).text)
+    return { value: { isSent: true, channel: 'terminal_bell' } } as never
+  })
+  on('ui.cancelNotify', () => ({ value: { isCancelled: true } }) as never)
   on('tool.register', (_$, e) => {
     seen.tools.push({ name: e.name, description: e.description })
     return { value: { tool: `mcp__ctm__${e.name}` } } as never
@@ -1026,6 +1057,8 @@ describe('models', () => {
 
 describe('switch_model', () => {
   const sw = (extra: Record<string, unknown>) => ({ tool: 'mcp__ctm__switch_model', resumePrompt: RESUME, ...extra }) as never
+  // What the engine hands a PreModelSwitch hook, less the models.
+  const PRE = { from_model: 'claude-opus-5-5', source: 'command', context_tokens: 120_000, prompt_cache_warm: true, cache_ttl: '1h', estimated_cache_write_usd: 0.3, pricing: 'catalog' }
 
   test('refuses without a resume prompt, from subagents, and an unknown alias', async ($, on) => {
     world(on)
@@ -1130,6 +1163,256 @@ describe('switch_model', () => {
     expect(seen.commands).toEqual(['model haiku'])
     expect(during.map(r => r.permissionDecision)).toEqual(['allow'])
     expect((await pre('haiku')).permissionDecision).toBeUndefined() // over once CTM's switch ran
+  })
+
+  test('takes the switch for its own by the model the engine resolved, not only by the name as typed', async ($, on) => {
+    const pre = (requested: string | null, to: string, source = 'command') =>
+      $.classic.PreModelSwitch({ ...PRE, requested_model: requested, to_model: to, source } as never)
+    const during: (string | undefined)[] = []
+    const seen = world(on, USAGE, {
+      duringModel: async () => {
+        during.push((await pre('claude-opus-5-5', 'claude-opus-5-5')).permissionDecision) // the engine put the id in the alias's place
+        during.push((await pre('OPUS[1m]', 'claude-opus-5-5')).permissionDecision)
+        during.push((await pre('haiku', 'claude-haiku-5-5')).permissionDecision) // another switch: the person's
+        during.push((await pre('opus', 'claude-opus-5-5', 'picker')).permissionDecision) // the picker is a person
+      },
+    })
+    seen.model.current = 'claude-sonnet-5-5'
+    on('classic.PreModelSwitch', () => ({}) as never)
+    const clock = mock.clock(on, { now: 1_000_000 })
+    on('turn.complete', () => ({ text: '' }) as never)
+    await $.tool.call(sw({ model: 'opus' }))
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(during).toEqual(['allow', 'allow', undefined, undefined])
+  })
+
+  test('a fresh copy of the module confirms the switch an earlier copy asked for', async ($, on) => {
+    world(on)
+    on('session.id', () => ({ value: 'sess-1' }) as never)
+    const kept = { current: { session: 'sess-1', model: 'haiku', at: 990_000, seen: null } as Record<string, unknown> }
+    on('state.get', (_$, e, next) => {
+      if ((e as unknown as { key: string }).key !== 'ownSwitch') return next(e)
+      return { value: { value: kept.current, version: 1 } } as never
+    })
+    const written: unknown[] = []
+    on('state.set', (_$, e, next) => {
+      if ((e as unknown as { key: string }).key !== 'ownSwitch') return next(e)
+      written.push((e as unknown as { value: unknown }).value)
+      return { value: { version: 2 } } as never
+    })
+    on('classic.PreModelSwitch', () => ({}) as never)
+    mock.clock(on, { now: 1_000_000 })
+    const pre = () => $.classic.PreModelSwitch({ ...PRE, requested_model: 'haiku', to_model: 'claude-haiku-5-5' } as never)
+
+    expect((await pre()).permissionDecision).toBe('allow')
+    expect(written).toEqual([{ session: 'sess-1', model: 'haiku', at: 990_000, seen: { requested: 'haiku', to: 'claude-haiku-5-5', source: 'command', answer: 'allow' } }])
+    kept.current = { session: 'sess-2', model: 'haiku', at: 990_000, seen: null } // another session's
+    expect((await pre()).permissionDecision).toBeUndefined()
+    kept.current = { session: 'sess-1', model: 'haiku', at: 1_000_000 - 31 * 60_000, seen: null } // long over
+    expect((await pre()).permissionDecision).toBeUndefined()
+    kept.current = { session: 'sess-1', model: null, at: 0, seen: null } // none runs
+    expect((await pre()).permissionDecision).toBeUndefined()
+  })
+
+  describe('where the engine asks "Switch model?" all the same', () => {
+    const QUESTION = [
+      '⏺ earlier output',
+      '▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔',
+      '   Switch model?',
+      '   Your next response will be slower and use more tokens',
+      '',
+      '   This conversation is cached for the current model.',
+      '   Switching to Haiku 5.5 means the full history gets',
+      '   re-read.',
+      '',
+      '   ❯ 1. Yes, switch to Haiku 5.5',
+      '     2. No, go back',
+      '',
+    ].join('\n')
+    // /model stays open, as it does while the question waits; `answer()` lets it go on.
+    const held = () => {
+      let answer = () => {}
+      const open = new Promise<void>(resolve => (answer = resolve))
+      return { duringModel: () => open, answer: () => answer() }
+    }
+    const inTmux = (on: On, pane: string | null = '%7') =>
+      on('env.get', (_$, e) => {
+        const name = (e as unknown as { name: string }).name
+        return { value: name === 'TMUX_PANE' ? (pane ?? undefined) : name === 'TMUX' && pane ? '/tmp/tmux-501/default,1,0' : undefined } as never
+      })
+    const start = async ($: Engine, on: On, isInteractive = true) => {
+      const clock = mock.clock(on, { now: 1_000_000 })
+      on('turn.complete', () => ({ text: '' }) as never)
+      on('session.start', () => ({ cwd: '/' }) as never)
+      await $.session.start({ cwd: '/', surface: isInteractive ? 'terminal' : null, isInteractive } as never)
+      await $.tool.call(sw({ model: 'haiku' }))
+      await $.turn.complete(turn)
+      await clock.advance(1_000) // /model runs now, and stays open
+      return clock
+    }
+    // The person (or CTM's Enter) answered: /model goes on, and the resume prompt follows.
+    const answered = async (model: { answer: () => void }, clock: { advance: (ms: number) => Promise<unknown> }, seen: { prompts: string[] }) => {
+      model.answer()
+      for (let i = 0; i < 50 && seen.prompts.length === 0; i++) await clock.advance(10)
+    }
+    const told = (seen: { toasts: string[] }) => seen.toasts.filter(text => text.includes('has waited'))
+
+    test('in tmux it presses Enter on exactly that question in its own pane', async ($, on) => {
+      const model = held()
+      const shown = { current: '❯ \n' }
+      const seen = world(on, USAGE, { duringModel: model.duringModel, screen: () => shown.current })
+      inTmux(on)
+      const clock = await start($, on)
+      expect(seen.commands).toEqual(['model haiku'])
+      await clock.advance(3_000)
+      expect(seen.tmux).toEqual([['tmux', 'capture-pane', '-p', '-t', '%7']]) // nothing open: no key
+      expect(seen.paneChecks).toEqual([['tmux', 'display-message', '-p', '-t', '%7', '#{pane_tty}']])
+      shown.current = QUESTION
+      await clock.advance(2_000)
+      expect(seen.tmux.slice(1)).toEqual([['tmux', 'capture-pane', '-p', '-t', '%7'], ['tmux', 'send-keys', '-t', '%7', 'Enter']])
+      await answered(model, clock, seen)
+      await clock.advance(10_000)
+      expect(seen.tmux.length).toBe(3) // the watch ended with the command
+      expect(seen.model.current).toBe('claude-haiku-5-5')
+      expect(seen.paneChecks.length).toBe(1) // asked once per switch
+      expect(seen.prompts[0]).toContain('The engine asked "Switch model?" all the same; CTM pressed Enter on it through tmux, and the switch took 5 s.')
+      expect(seen.prompts[0]).toContain("What CTM saw: the engine did not call CTM's PreModelSwitch hook for it.")
+      expect(told(seen)).toEqual([])
+    })
+
+    test('the question a hook asked for, a cursor on No and text above the prompt are left alone', async ($, on) => {
+      const model = held()
+      const shown = { current: QUESTION.replace('Your next response will be slower and use more tokens', 'A PreModelSwitch hook asked you to confirm') }
+      const seen = world(on, USAGE, { duringModel: model.duringModel, screen: () => shown.current })
+      inTmux(on)
+      const clock = await start($, on)
+      await clock.advance(3_000)
+      shown.current = QUESTION.replace('❯ 1. Yes', '  1. Yes').replace('  2. No', '❯ 2. No')
+      await clock.advance(2_000)
+      shown.current = `${QUESTION}────────\n❯ \n────────\n  ⏵⏵ bypass permissions on\n` // quoted in the transcript, the prompt beneath
+      await clock.advance(2_000)
+      expect(seen.tmux.filter(argv => argv[1] === 'send-keys')).toEqual([])
+      expect(seen.tmux.length).toBe(3)
+      await answered(model, clock, seen)
+      expect(seen.prompts[0]).not.toContain('Switch model?')
+    })
+
+    test('Enter is pressed twice at most; then the person is told', async ($, on) => {
+      const model = held()
+      const seen = world(on, USAGE, { duringModel: model.duringModel, screen: () => QUESTION })
+      inTmux(on)
+      const clock = await start($, on)
+      await clock.advance(18_000)
+      expect(seen.tmux.filter(argv => argv[1] === 'send-keys').length).toBe(2)
+      expect(told(seen)).toEqual([])
+      await clock.advance(4_000)
+      expect(told(seen)).toEqual(['CTM: the switch to haiku has waited 21 s – if "Switch model?" is open, press Enter to confirm it'])
+      expect(seen.notices).toEqual(told(seen))
+      const looks = seen.tmux.length
+      await clock.advance(60_000)
+      expect(seen.tmux.length).toBe(looks) // nothing more to do
+      await answered(model, clock, seen)
+      expect(seen.prompts[0]).toContain('The engine asked "Switch model?" all the same; CTM pressed Enter on it through tmux, and the switch took 82 s.')
+    })
+
+    test('in tmux a wait at anything but that question is told after 20 s, without a key', async ($, on) => {
+      const model = held()
+      const hooks = QUESTION.replace('Your next response will be slower and use more tokens', 'A PreModelSwitch hook asked you to confirm')
+      const seen = world(on, USAGE, { duringModel: model.duringModel, screen: () => hooks })
+      inTmux(on)
+      const clock = await start($, on)
+      await clock.advance(18_000)
+      expect(told(seen)).toEqual([])
+      await clock.advance(4_000)
+      expect(told(seen)).toEqual(['CTM: the switch to haiku has waited 21 s – if "Switch model?" is open, press Enter to confirm it'])
+      expect(seen.notices).toEqual(told(seen))
+      await clock.advance(40_000)
+      expect(told(seen).length).toBe(1)
+      expect(seen.tmux.filter(argv => argv[1] === 'send-keys')).toEqual([])
+      await answered(model, clock, seen)
+      expect(seen.prompts[0]).toContain('The switch waited 62 s, most likely at the engine\'s "Switch model?" question, until a person answered it.')
+    })
+
+    for (const [name, ttys] of [
+      ['a pane that is another terminal than this session\'s', { paneTty: '/dev/ttys099' }],
+      ['a pane while the session\'s own terminal cannot be told', { ownTty: null }],
+    ] as const) {
+      test(`${name} gets no look and no key; the person is told`, async ($, on) => {
+        const model = held()
+        const seen = world(on, USAGE, { duringModel: model.duringModel, screen: () => QUESTION, ...ttys })
+        inTmux(on)
+        const clock = await start($, on)
+        await clock.advance(22_000)
+        expect(seen.tmux).toEqual([])
+        expect(seen.paneChecks.length).toBe(1)
+        expect(told(seen)).toEqual(['CTM: the switch to haiku has waited 21 s – if "Switch model?" is open, press Enter to confirm it'])
+        await answered(model, clock, seen)
+        expect(seen.prompts[0]).toContain('most likely at the engine\'s "Switch model?" question, until a person answered it.')
+      })
+    }
+
+    test('outside tmux it runs no tmux and tells the person after 20 s', async ($, on) => {
+      const model = held()
+      const seen = world(on, USAGE, { duringModel: model.duringModel, screen: () => QUESTION })
+      inTmux(on, null)
+      const clock = await start($, on)
+      await clock.advance(18_000)
+      expect(told(seen)).toEqual([])
+      await clock.advance(4_000)
+      expect(told(seen)).toEqual(['CTM: the switch to haiku has waited 21 s – if "Switch model?" is open, press Enter to confirm it'])
+      expect(seen.notices).toEqual(told(seen))
+      await clock.advance(40_000)
+      expect(told(seen).length).toBe(1)
+      expect(seen.tmux).toEqual([])
+      await answered(model, clock, seen)
+      expect(seen.prompts[0]).toContain('The switch waited 62 s, most likely at the engine\'s "Switch model?" question, until a person answered it.')
+    })
+
+    test('with nobody at the prompt it does not touch the pane it inherited', async ($, on) => {
+      const model = held()
+      const seen = world(on, USAGE, { duringModel: model.duringModel, screen: () => QUESTION })
+      inTmux(on)
+      const clock = await start($, on, false)
+      await clock.advance(10_000)
+      expect(seen.tmux).toEqual([])
+      expect(seen.paneChecks).toEqual([])
+      await answered(model, clock, seen)
+    })
+
+    test('the note names what the hook saw of the switch', async ($, on) => {
+      const model = held()
+      const seen = world(on, USAGE, {
+        duringModel: async () => {
+          await $.classic.PreModelSwitch({ ...PRE, requested_model: 'claude-fable-5-2', to_model: 'claude-fable-5-2' } as never)
+          await model.duringModel()
+        },
+        screen: () => QUESTION,
+      })
+      on('classic.PreModelSwitch', () => ({}) as never)
+      inTmux(on)
+      const clock = await start($, on)
+      await clock.advance(3_000)
+      await answered(model, clock, seen)
+      expect(seen.prompts[0]).toContain(
+        `What CTM saw: CTM's PreModelSwitch hook did not take it for its own (requested_model "claude-fable-5-2", to_model "claude-fable-5-2", source command).`,
+      )
+    })
+
+    test('a switch that goes through at once runs no tmux and adds nothing to the note', async ($, on) => {
+      const seen = world(on, USAGE, { screen: () => QUESTION })
+      inTmux(on)
+      const clock = mock.clock(on, { now: 1_000_000 })
+      on('turn.complete', () => ({ text: '' }) as never)
+      on('session.start', () => ({ cwd: '/' }) as never)
+      await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as never)
+      await $.tool.call(sw({ model: 'haiku' }))
+      await $.turn.complete(turn)
+      await clock.advance(60_000)
+      expect(seen.tmux).toEqual([])
+      expect(told(seen)).toEqual([])
+      expect(seen.prompts[0]).not.toContain('Switch model?')
+    })
   })
 
   test('puts the person’s default back where /model saved the switch for new sessions', async ($, on) => {

@@ -123,6 +123,19 @@ legend is then in the system prompt as usual.
     full history gets re-read" before a switch. CTM confirms its own switch through a
     `PreModelSwitch` hook, so the session does not stand still waiting for an answer; a switch you
     make yourself is asked as always, and a settings hook of yours that blocks or asks keeps its say.
+    CTM keeps the mark of its own switch in `$.state`, so a copy of the module that came in
+    meanwhile (a reload, a replaced hooks worker) still confirms it.
+  - **If the question comes all the same**, CTM watches its own `/model` while it runs. No engine
+    call answers that question, so what it can do depends on where the session runs: in tmux
+    (`TMUX_PANE`, a person's session) it looks at its own pane from 3 s on and presses Enter when
+    exactly that question stands at the end of the screen with the cursor on "Yes" – at most
+    twice, never on the question a hook of yours asked for, never in another pane: the pane
+    `TMUX_PANE` names counts only when its terminal is the session's own (an editor started from
+    a pane inherits the variable). Anywhere else, where the screen shows something else, and
+    where Enter did not help, it tells you after 20 s with a toast and a notification
+    (`$.ui.notify`: your notification channel) that the switch waits. The model's message then
+    says how the question got answered and what CTM's hook saw of the switch (`requested_model`,
+    `to_model`, `source`, or that the engine never called it) – what a bug report needs.
   - `resumePrompt` is required and written as for `reset`; afterwards the model gets it together
     with the model it now runs on.
   - `reset: "compact"` (with `instructions`) or `"clear"` runs that reset **first**, then the

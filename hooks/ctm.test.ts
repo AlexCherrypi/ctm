@@ -80,6 +80,10 @@ type WorldOpts = {
   duringModel?: () => Promise<void>
   // What `tmux capture-pane` shows of the session's own pane.
   screen?: () => string
+  // The terminal tmux names for the pane, and the one the session's process has
+  // (null: it cannot be told). Left out, they are the same terminal.
+  paneTty?: string
+  ownTty?: string | null
 }
 
 function world(on: On, initial: Usage = USAGE, opts: WorldOpts = {}) {
@@ -95,6 +99,8 @@ function world(on: On, initial: Usage = USAGE, opts: WorldOpts = {}) {
     checks: [] as string[],
     spawns: [] as string[][],
     tmux: [] as string[][],
+    // The questions whose terminal a pane is, and whose this process is.
+    paneChecks: [] as string[][],
     toasts: [] as string[],
     notices: [] as string[],
     // What the usage meter answers (its rate_limits); undefined: the call fails.
@@ -113,6 +119,14 @@ function world(on: On, initial: Usage = USAGE, opts: WorldOpts = {}) {
       return {
         value: answer === undefined ? { exitCode: 1, stdout: '', stderr: 'failed' } : { exitCode: 0, stdout: usageStdout(answer), stderr: '' },
       } as never
+    }
+    if (argv[0] === 'tmux' && argv[1] === 'display-message') {
+      seen.paneChecks.push(argv)
+      return { value: { exitCode: 0, stdout: `${opts.paneTty ?? '/dev/ttys007'}\n`, stderr: '' } } as never
+    }
+    if (argv[0] === 'sh' && argv[2]?.includes('ps -o ppid=')) {
+      const tty = opts.ownTty === undefined ? 'ttys007' : opts.ownTty
+      return { value: { exitCode: tty === null ? 1 : 0, stdout: tty === null ? '' : `${tty}   \n`, stderr: '' } } as never
     }
     if (argv[0] === 'tmux') {
       seen.tmux.push(argv)
@@ -1253,6 +1267,7 @@ describe('switch_model', () => {
       expect(seen.commands).toEqual(['model haiku'])
       await clock.advance(3_000)
       expect(seen.tmux).toEqual([['tmux', 'capture-pane', '-p', '-t', '%7']]) // nothing open: no key
+      expect(seen.paneChecks).toEqual([['tmux', 'display-message', '-p', '-t', '%7', '#{pane_tty}']])
       shown.current = QUESTION
       await clock.advance(2_000)
       expect(seen.tmux.slice(1)).toEqual([['tmux', 'capture-pane', '-p', '-t', '%7'], ['tmux', 'send-keys', '-t', '%7', 'Enter']])
@@ -1260,6 +1275,7 @@ describe('switch_model', () => {
       await clock.advance(10_000)
       expect(seen.tmux.length).toBe(3) // the watch ended with the command
       expect(seen.model.current).toBe('claude-haiku-5-5')
+      expect(seen.paneChecks.length).toBe(1) // asked once per switch
       expect(seen.prompts[0]).toContain('The engine asked "Switch model?" all the same; CTM pressed Enter on it through tmux, and the switch took 5 s.')
       expect(seen.prompts[0]).toContain("What CTM saw: the engine did not call CTM's PreModelSwitch hook for it.")
       expect(told(seen)).toEqual([])
@@ -1300,6 +1316,42 @@ describe('switch_model', () => {
       expect(seen.prompts[0]).toContain('The engine asked "Switch model?" all the same; CTM pressed Enter on it through tmux, and the switch took 82 s.')
     })
 
+    test('in tmux a wait at anything but that question is told after 20 s, without a key', async ($, on) => {
+      const model = held()
+      const hooks = QUESTION.replace('Your next response will be slower and use more tokens', 'A PreModelSwitch hook asked you to confirm')
+      const seen = world(on, USAGE, { duringModel: model.duringModel, screen: () => hooks })
+      inTmux(on)
+      const clock = await start($, on)
+      await clock.advance(18_000)
+      expect(told(seen)).toEqual([])
+      await clock.advance(4_000)
+      expect(told(seen)).toEqual(['CTM: the switch to haiku has waited 21 s – if "Switch model?" is open, press Enter to confirm it'])
+      expect(seen.notices).toEqual(told(seen))
+      await clock.advance(40_000)
+      expect(told(seen).length).toBe(1)
+      expect(seen.tmux.filter(argv => argv[1] === 'send-keys')).toEqual([])
+      await answered(model, clock, seen)
+      expect(seen.prompts[0]).toContain('The switch waited 62 s, most likely at the engine\'s "Switch model?" question, until a person answered it.')
+    })
+
+    for (const [name, ttys] of [
+      ['a pane that is another terminal than this session\'s', { paneTty: '/dev/ttys099' }],
+      ['a pane while the session\'s own terminal cannot be told', { ownTty: null }],
+    ] as const) {
+      test(`${name} gets no look and no key; the person is told`, async ($, on) => {
+        const model = held()
+        const seen = world(on, USAGE, { duringModel: model.duringModel, screen: () => QUESTION, ...ttys })
+        inTmux(on)
+        const clock = await start($, on)
+        await clock.advance(22_000)
+        expect(seen.tmux).toEqual([])
+        expect(seen.paneChecks.length).toBe(1)
+        expect(told(seen)).toEqual(['CTM: the switch to haiku has waited 21 s – if "Switch model?" is open, press Enter to confirm it'])
+        await answered(model, clock, seen)
+        expect(seen.prompts[0]).toContain('most likely at the engine\'s "Switch model?" question, until a person answered it.')
+      })
+    }
+
     test('outside tmux it runs no tmux and tells the person after 20 s', async ($, on) => {
       const model = held()
       const seen = world(on, USAGE, { duringModel: model.duringModel, screen: () => QUESTION })
@@ -1324,6 +1376,7 @@ describe('switch_model', () => {
       const clock = await start($, on, false)
       await clock.advance(10_000)
       expect(seen.tmux).toEqual([])
+      expect(seen.paneChecks).toEqual([])
       await answered(model, clock, seen)
     })
 

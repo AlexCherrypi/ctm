@@ -1525,12 +1525,30 @@ async function sawOwnSwitch($: EngineInterface, seen: OwnSwitchSeen): Promise<vo
   if (kept) await safe(() => $.state.set(OWN_SWITCH, { ...kept, seen: keep(kept.seen) }))
 }
 
-// The tmux pane this session is drawn in; null outside tmux, or with nobody at the
+// The tmux pane the environment names; null outside tmux, or with nobody at the
 // prompt (such a session inherits the variables of whatever started it).
-async function ownPane($: EngineInterface): Promise<string | null> {
+async function namedPane($: EngineInterface): Promise<string | null> {
   if (!interactive) return null
   const pane = (await safe(() => $.env.get('TMUX_PANE'))) ?? ''
   return /^%\d+$/.test(pane) && (await safe(() => $.env.get('TMUX'))) ? pane : null
+}
+
+// Prints the terminal of the process this module runs in: the first one up the line of
+// parents that has a terminal at all (a child the engine starts may have none).
+const OWN_TTY =
+  'p=$PPID; n=0; while [ "$p" -gt 1 ] && [ "$n" -lt 8 ]; do set -- $(ps -o ppid= -o tty= -p "$p"); case "$2" in ""|"?"|"??"|"-") ;; *) echo "$2"; exit 0 ;; esac; p=${1:-0}; n=$((n+1)); done; exit 1'
+
+// Is that pane the terminal this session is drawn in? Whatever was started from a pane
+// inherits its variables (an editor with terminals of its own, say), and an id may name
+// another pane once the tmux server started anew. Only the pane whose terminal is this
+// process's own is CTM's to look at and to press a key in; in doubt it is not.
+async function isOwnPane($: EngineInterface, pane: string): Promise<boolean> {
+  const tty = async (argv: string[]): Promise<string> => {
+    const ran = await safe(() => $.process.run(argv, { timeoutMs: TMUX_TIMEOUT_MS }))
+    return ran?.exitCode === 0 ? ran.stdout.trim().replace(/^\/dev\//, '') : ''
+  }
+  const ofPane = await tty(['tmux', 'display-message', '-p', '-t', pane, '#{pane_tty}'])
+  return /^[\w/]+$/.test(ofPane) && ofPane === (await tty(['sh', '-c', OWN_TTY]))
 }
 
 // The engine's "Switch model?" question about a warm prompt cache, exactly as it stands
@@ -1557,10 +1575,12 @@ type SwitchWatch = {
 // answer and the session stands still. No engine call answers that question, so:
 // in tmux – the last resort, and the only place CTM can press a key – it looks at its
 // own pane and presses Enter when exactly that question is open; anywhere else, and
-// where that did not help, it tells the person (a toast and a notification).
+// where that did not help or the screen shows something else, it tells the person (a
+// toast and a notification).
 function watchOwnSwitch($: EngineInterface, model: string, startedAt: number): SwitchWatch {
   let timer: { cancel: () => void } | null = null
   let stopped = false
+  let isMine: boolean | null = null // the pane the environment names is this session's; asked once
   const watch: SwitchWatch = {
     stop: () => {
       stopped = true
@@ -1576,7 +1596,9 @@ function watchOwnSwitch($: EngineInterface, model: string, startedAt: number): S
     timer = null
     if (stopped) return
     const waited = ((await safe(() => $.clock.now())) ?? startedAt) - startedAt
-    const pane = await ownPane($)
+    const named = await namedPane($)
+    if (named && isMine === null) isMine = await isOwnPane($, named)
+    const pane = named && isMine ? named : null
     let isOpen: boolean | null = null // null: CTM cannot look
     if (pane) {
       const shot = await safe(() => $.process.run(['tmux', 'capture-pane', '-p', '-t', pane], { timeoutMs: TMUX_TIMEOUT_MS }))
@@ -1587,8 +1609,9 @@ function watchOwnSwitch($: EngineInterface, model: string, startedAt: number): S
     if (isOpen && pane && watch.confirms < SWITCH_CONFIRMS_MAX) {
       const key = await safe(() => $.process.run(['tmux', 'send-keys', '-t', pane, 'Enter'], { timeoutMs: TMUX_TIMEOUT_MS }))
       if (key?.exitCode === 0) watch.confirms += 1
-    } else if (!watch.isTold && waited >= SWITCH_TELL_AFTER_MS && (isOpen || (isOpen === null && !busy))) {
-      // Open and Enter did not close it, or nothing to look at: while a turn runs the command is only queued.
+    } else if (!watch.isTold && waited >= SWITCH_TELL_AFTER_MS && (isOpen || !busy)) {
+      // Open and Enter did not close it, or something else on the screen (another wording,
+      // a hook's question), or nothing to look at. While a turn runs the command is only queued.
       watch.isTold = true
       const text = `CTM: the switch to ${model} has waited ${Math.round(waited / 1000)} s – if "Switch model?" is open, press Enter to confirm it`
       toast($, text)

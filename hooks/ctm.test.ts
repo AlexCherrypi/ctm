@@ -1461,6 +1461,175 @@ describe('switch_model', () => {
     expect(seen.prompts[0]).toContain('(model: none, removed again)')
   })
 
+  describe('several sessions switch at the same time', () => {
+    const path = '/home/u/.claude/settings.json'
+    const KEY = 'default:model'
+    const NOW = 1_000_000
+    // The person's settings file, and what `/model` saves in it.
+    const settingsFile = (on: On, settings: Record<string, unknown>) => {
+      const files: Record<string, string> = { [path]: `${JSON.stringify(settings, null, 2)}\n` }
+      on('env.get', (_$, e) => ({ value: (e as unknown as { name: string }).name === 'HOME' ? '/home/u' : undefined }) as never)
+      on('fs.read', (_$, e) => ({ value: files[(e as unknown as { path: string }).path] ?? '' }) as never)
+      on('fs.write', (_$, e) => {
+        files[e.path] = e.text
+        return { value: undefined } as never
+      })
+      return {
+        files,
+        model: () => JSON.parse(files[path] ?? '{}').model as unknown,
+        // As another session's /model does.
+        save: (model: string) => (files[path] = `${JSON.stringify({ ...JSON.parse(files[path] ?? '{}'), model }, null, 2)}\n`),
+      }
+    }
+    // $.store as the sessions of a machine share it: a version per key, compare-and-set.
+    // `put` writes as another session does; `beforeSet` runs once, ahead of the next write.
+    const sharedStore = (on: On, entries: Record<string, unknown> = {}) => {
+      const values = new Map<string, unknown>(Object.entries(entries))
+      const versions = new Map<string, number>()
+      let last = 0
+      const versionOf = (key: string): number => {
+        if (!values.has(key)) return 0
+        if (!versions.has(key)) versions.set(key, ++last)
+        return versions.get(key) as number
+      }
+      const store = {
+        get: (key: string) => values.get(key) as { has: boolean; was?: unknown; holders: Record<string, number> } | undefined,
+        put: (key: string, value: unknown) => {
+          values.set(key, value)
+          versions.set(key, ++last)
+        },
+        beforeSet: null as (() => void) | null,
+        sets: 0,
+      }
+      on('store.get', (_$, e) => ({ value: values.get(e.key), ...(e.isVersioned ? { version: versionOf(e.key) } : {}) }) as never)
+      on('store.set', (_$, e) => {
+        const first = store.beforeSet
+        store.beforeSet = null
+        first?.()
+        store.sets += 1
+        if (e.ifVersion !== undefined && versionOf(e.key) !== e.ifVersion) return { value: { isSet: false, version: versionOf(e.key) } } as never
+        store.put(e.key, JSON.parse(JSON.stringify(e.value)))
+        return { value: e.ifVersion !== undefined ? { isSet: true, version: versionOf(e.key) } : undefined } as never
+      })
+      on('store.delete', (_$, e) => {
+        if (e.ifVersion !== undefined && versionOf(e.key) !== e.ifVersion) return { value: { isDeleted: false, version: versionOf(e.key) } } as never
+        values.delete(e.key)
+        versions.delete(e.key)
+        return { value: e.ifVersion !== undefined ? { isDeleted: true, version: 0 } : undefined } as never
+      })
+      return store
+    }
+    const run = async ($: Engine, on: On, model = 'haiku') => {
+      const clock = mock.clock(on, { now: NOW })
+      on('turn.complete', () => ({ text: '' }) as never)
+      on('session.id', () => ({ value: 'sess-1' }) as never)
+      await $.tool.call(sw({ model }))
+      await $.turn.complete(turn)
+      await clock.advance(2_000)
+      return clock
+    }
+
+    test('alone, it holds the default while /model runs and lets go after', async ($, on) => {
+      const file = settingsFile(on, { theme: 'dark', model: 'fable' })
+      const store = sharedStore(on)
+      const during: unknown[] = []
+      const seen = world(on, USAGE, { savesDefaultIn: { path, files: file.files }, duringModel: async () => void during.push(store.get(KEY)) })
+      await run($, on)
+      expect(during).toHaveLength(1)
+      const held = during[0] as { has: boolean; was: unknown; holders: Record<string, number> }
+      expect({ has: held.has, was: held.was }).toEqual({ has: true, was: 'fable' })
+      expect(Object.keys(held.holders)).toHaveLength(1)
+      expect(Object.keys(held.holders)[0]).toContain('sess-1:')
+      expect(file.model()).toBe('fable')
+      expect(store.get(KEY)).toBeUndefined() // the next switch reads the file again
+      expect(seen.prompts[0]).toContain('CTM put the previous default back (model: "fable")')
+    })
+
+    test('what another session’s /model just saved is not taken for the person’s default', async ($, on) => {
+      // The other session read "fable" and holds it; its /model has saved "sonnet" already.
+      const file = settingsFile(on, { theme: 'dark', model: 'sonnet' })
+      const store = sharedStore(on, { [KEY]: { has: true, was: 'fable', holders: { 'sess-2:999000:1': NOW - 1_000 } } })
+      const seen = world(on, USAGE, { savesDefaultIn: { path, files: file.files } })
+      await run($, on)
+      expect(seen.model.current).toBe('claude-haiku-5-5')
+      expect(file.model()).toBe('fable')
+      expect(seen.prompts[0]).toContain('CTM put the previous default back (model: "fable")')
+      // The other session still holds it; this one is out.
+      expect(store.get(KEY)).toEqual({ has: true, was: 'fable', holders: { 'sess-2:999000:1': NOW - 1_000 } })
+    })
+
+    test('where the other session read that the settings named no model, none stays', async ($, on) => {
+      const file = settingsFile(on, { theme: 'dark', model: 'sonnet' })
+      sharedStore(on, { [KEY]: { has: false, holders: { 'sess-2:999000:1': NOW - 1_000 } } })
+      const seen = world(on, USAGE, { savesDefaultIn: { path, files: file.files } })
+      await run($, on)
+      expect(JSON.parse(file.files[path] ?? '')).toEqual({ theme: 'dark' })
+      expect(seen.prompts[0]).toContain('(model: none, removed again)')
+    })
+
+    test('a session that joins between this one’s look and its write is seen', async ($, on) => {
+      const file = settingsFile(on, { model: 'fable' })
+      const store = sharedStore(on)
+      const seen = world(on, USAGE, { savesDefaultIn: { path, files: file.files } })
+      // Ahead of this session's first write the other one joins, and its /model saves at once.
+      store.beforeSet = () => {
+        store.put(KEY, { has: true, was: 'fable', holders: { 'sess-2:999999:1': NOW + 1_000 } })
+        file.save('sonnet')
+      }
+      await run($, on)
+      expect(file.model()).toBe('fable')
+      expect(seen.prompts[0]).toContain('CTM put the previous default back (model: "fable")')
+      expect(Object.keys(store.get(KEY)?.holders ?? {})).toEqual(['sess-2:999999:1'])
+    })
+
+    test('a holder that went silent (a crash) no longer speaks for the default', async ($, on) => {
+      // Its entry says "fable"; the person has chosen "opus" since.
+      const file = settingsFile(on, { model: 'opus' })
+      const store = sharedStore(on, { [KEY]: { has: true, was: 'fable', holders: { 'sess-2:1:1': NOW - 61_000 } } })
+      const seen = world(on, USAGE, { savesDefaultIn: { path, files: file.files } })
+      await run($, on)
+      expect(file.model()).toBe('opus')
+      expect(seen.prompts[0]).toContain('CTM put the previous default back (model: "opus")')
+      expect(store.get(KEY)).toBeUndefined()
+    })
+
+    test('it beats while /model waits, so a long wait does not look like a crash', async ($, on) => {
+      const file = settingsFile(on, { model: 'fable' })
+      const store = sharedStore(on)
+      let answer = () => {}
+      const open = new Promise<void>(resolve => (answer = resolve))
+      const seen = world(on, USAGE, { savesDefaultIn: { path, files: file.files }, duringModel: () => open })
+      const clock = await run($, on) // /model runs since NOW + 1 s, and stays open
+      const started = Object.values(store.get(KEY)?.holders ?? {})[0] as number
+      await clock.advance(95_000)
+      const beat = Object.values(store.get(KEY)?.holders ?? {})[0] as number
+      expect(beat - started).toBe(90_000)
+      // The entry is gone (the others took this session for dead): the next beat puts it back.
+      store.put(KEY, undefined)
+      await clock.advance(10_000)
+      expect(store.get(KEY)).toMatchObject({ has: true, was: 'fable' })
+      answer()
+      for (let i = 0; i < 50 && seen.prompts.length === 0; i++) await clock.advance(10)
+      expect(file.model()).toBe('fable')
+      expect(store.get(KEY)).toBeUndefined()
+      const sets = store.sets
+      await clock.advance(60_000)
+      expect(store.sets).toBe(sets) // no beat after the command
+    })
+
+    test('a store that takes no write leaves it at the file read before the command', async ($, on) => {
+      const file = settingsFile(on, { model: 'fable' })
+      on('store.get', (_$, e) => ({ value: undefined, ...(e.isVersioned ? { version: 0 } : {}) }) as never)
+      on('store.set', () => {
+        throw new Error('store: lock timeout')
+      })
+      const seen = world(on, USAGE, { savesDefaultIn: { path, files: file.files } })
+      await run($, on)
+      expect(file.model()).toBe('fable')
+      expect(seen.prompts[0]).toContain('CTM put the previous default back (model: "fable")')
+    })
+  })
+
   test('compacts first, then switches, then resumes once', async ($, on) => {
     const seen = world(on)
     const clock = mock.clock(on, { now: 1_000_000 })

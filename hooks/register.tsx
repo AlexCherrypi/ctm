@@ -98,6 +98,12 @@ const T_SWITCHER_SWITCH = 'mcp__account-switcher__switch'
 const SWITCHER_CHECK_MS = 60_000
 const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max', 'auto']
 const STORE_SETTINGS = 'settings'
+// + a key of the person's settings file ('model'): its value while CTM's commands run.
+const STORE_DEFAULT = 'default:'
+// A holder beats this often while its command runs; one silent this long is taken for dead.
+const DEFAULT_BEAT_MS = 10_000
+const DEFAULT_HOLD_MS = 60_000
+const DEFAULT_TRIES = 6
 const NAG_EVERY_MS = 30 * 60_000
 // The compact threshold where neither the person nor the model set one (userConfig's default).
 const DEFAULT_COMPACT_THRESHOLD = '350k'
@@ -789,35 +795,165 @@ async function readJsonObject($: EngineInterface, path: string): Promise<Record<
   }
 }
 
+// A default of the person's while CTM's commands run, as the store keeps it for every
+// session of the machine (key: STORE_DEFAULT + the settings key): the value the settings
+// file held before the first of those commands started (has: the key was there), and who
+// runs one now – a holder each, with the time of its last beat (ms).
+type HeldDefault = { has: boolean; was?: unknown; holders: Record<string, number> }
+type UserDefault = { has: boolean; was: unknown }
+
+function asHeldDefault(value: unknown): HeldDefault | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const v = value as Record<string, unknown>
+  const holders = v.holders
+  if (typeof v.has !== 'boolean' || !holders || typeof holders !== 'object' || Array.isArray(holders)) return null
+  const beats: Record<string, number> = {}
+  for (const [id, at] of Object.entries(holders)) if (typeof at === 'number' && Number.isFinite(at)) beats[id] = at
+  return { has: v.has, ...(v.has ? { was: v.was } : {}), holders: beats }
+}
+
+// The holders whose last beat is fresh: one that crashed, or whose hooks worker was
+// replaced mid-command, falls out after DEFAULT_HOLD_MS.
+function liveHolders(held: HeldDefault | null, now: number, without?: string): Record<string, number> {
+  const live: Record<string, number> = {}
+  for (const [id, at] of Object.entries(held?.holders ?? {})) if (id !== without && now - at < DEFAULT_HOLD_MS) live[id] = at
+  return live
+}
+
+let defaultHolds = 0
+
+// Joins the sessions whose command may save `key` in the person's settings file, and
+// answers the person's own default: while another session holds it, the one that session
+// read – the file may show what its /model just saved, which is not the person's choice –
+// else the file's, read between the store's read and a write that lands only if nobody
+// joined or left meanwhile. isHeld: this session is a holder now (releaseDefault ends it).
+// null: the store cannot be used or the file cannot be read; the caller reads the file alone.
+async function holdDefault(
+  $: EngineInterface,
+  path: string,
+  key: string,
+  me: string,
+): Promise<{ value: UserDefault; isHeld: boolean } | null> {
+  let theirs: UserDefault | null = null
+  for (let i = 0; i < DEFAULT_TRIES; i++) {
+    const read = await safe(() => $.store.get(STORE_DEFAULT + key, { isVersioned: true }))
+    const now = await safe(() => $.clock.now())
+    if (!read || typeof read.version !== 'number' || now === undefined) break
+    const held = asHeldDefault(read.value)
+    const live = liveHolders(held, now)
+    let value: UserDefault
+    if (held && Object.keys(live).length > 0) {
+      value = { has: held.has, was: held.was }
+      theirs = value
+    } else {
+      const file = await readJsonObject($, path)
+      if (!file) return null
+      value = { has: key in file, was: file[key] }
+    }
+    const next: HeldDefault = { has: value.has, ...(value.has ? { was: value.was } : {}), holders: { ...live, [me]: now } }
+    const set = await safe(() => $.store.set(STORE_DEFAULT + key, next, { ifVersion: read.version }))
+    if (!set) break
+    if (set.isSet) return { value, isHeld: true }
+  }
+  return theirs ? { value: theirs, isHeld: false } : null
+}
+
+// A holder's beat while its command runs: the engine can keep /model waiting for minutes
+// (queued behind a turn, or at "Switch model?"). Where the entry is gone – the others took
+// this holder for dead – it is put back with the value this holder goes by.
+async function beatDefault($: EngineInterface, key: string, me: string, value: UserDefault): Promise<void> {
+  for (let i = 0; i < DEFAULT_TRIES; i++) {
+    const read = await safe(() => $.store.get(STORE_DEFAULT + key, { isVersioned: true }))
+    const now = await safe(() => $.clock.now())
+    if (!read || typeof read.version !== 'number' || now === undefined) return
+    const held = asHeldDefault(read.value) ?? { has: value.has, ...(value.has ? { was: value.was } : {}), holders: {} }
+    const next: HeldDefault = { ...held, holders: { ...liveHolders(held, now), [me]: now } }
+    const set = await safe(() => $.store.set(STORE_DEFAULT + key, next, { ifVersion: read.version }))
+    if (!set || set.isSet) return
+  }
+}
+
+// Ends this session's hold; the last holder takes the entry away, so the next command
+// reads the settings file again – and with it what the person changed since.
+async function releaseDefault($: EngineInterface, key: string, me: string): Promise<void> {
+  for (let i = 0; i < DEFAULT_TRIES; i++) {
+    const read = await safe(() => $.store.get(STORE_DEFAULT + key, { isVersioned: true }))
+    const now = await safe(() => $.clock.now())
+    if (!read || typeof read.version !== 'number' || now === undefined) return
+    const held = asHeldDefault(read.value)
+    if (!held || !(me in held.holders)) return
+    const others = liveHolders(held, now, me)
+    const done =
+      Object.keys(others).length > 0
+        ? (await safe(() => $.store.set(STORE_DEFAULT + key, { ...held, holders: others }, { ifVersion: read.version })))?.isSet
+        : (await safe(() => $.store.delete(STORE_DEFAULT + key, { ifVersion: read.version })))?.isDeleted
+    if (done !== false) return
+  }
+}
+
 // Runs one of the engine's commands that CTM means for this session only and puts back
 // what it saved in the person's settings file as their default for new sessions: in an
 // interactive session `/model <name>` answers "Set model to … and saved as your default
 // for new sessions" and writes `model` there, `/effort` can save the level. Only the keys
 // named, only where the command changed them; a file CTM cannot read or parse stays as it is.
+// "Before" is the same for every session whose command runs at the same time (holdDefault):
+// read alone, a second session would take what the first one's command just saved for the
+// person's default and put that back. Where the store cannot be used, the file read before
+// the command stands in, as it did before 0.18.4.
 async function keepUserDefaults<T>(
   $: EngineInterface,
   keys: readonly string[],
   run: () => Promise<T>,
 ): Promise<{ result: T; restored: { key: string; was: unknown }[] }> {
   const path = await userSettingsFile($)
-  const before = path ? await readJsonObject($, path) : null
-  const result = await run()
-  if (!path || !before) return { result, restored: [] }
-  const after = await readJsonObject($, path)
-  if (!after) return { result, restored: [] }
-  const changed = keys.filter(key => JSON.stringify(after[key]) !== JSON.stringify(before[key]))
-  if (changed.length === 0) return { result, restored: [] }
-  const kept: Record<string, unknown> = { ...after }
-  for (const key of changed) {
-    if (key in before) kept[key] = before[key]
-    else delete kept[key]
+  if (!path) return { result: await run(), restored: [] }
+  const me = `${(await safe(() => $.session.id())) ?? ''}:${(await safe(() => $.clock.now())) ?? 0}:${++defaultHolds}`
+  const before = new Map<string, UserDefault>()
+  const held: string[] = []
+  for (const key of keys) {
+    const hold = await holdDefault($, path, key, me)
+    if (!hold) continue
+    before.set(key, hold.value)
+    if (hold.isHeld) held.push(key)
   }
+  if (before.size < keys.length) {
+    const file = await readJsonObject($, path)
+    for (const key of keys) if (file && !before.has(key)) before.set(key, { has: key in file, was: file[key] })
+  }
+  let timer: { cancel: () => void } | null = null
+  let isRunning = true
+  const beat = async (): Promise<void> => {
+    timer = null
+    for (const key of held) if (isRunning) await beatDefault($, key, me, before.get(key) as UserDefault)
+    if (isRunning) timer = $.clock.after(DEFAULT_BEAT_MS, () => void beat())
+  }
+  if (held.length > 0) timer = $.clock.after(DEFAULT_BEAT_MS, () => void beat())
   try {
-    await $.fs.write(path, `${JSON.stringify(kept, null, 2)}\n`)
-  } catch {
-    return { result, restored: [] }
+    const result = await run()
+    const after = before.size > 0 ? await readJsonObject($, path) : null
+    if (!after) return { result, restored: [] }
+    const changed = keys.filter(key => {
+      const b = before.get(key)
+      return b !== undefined && JSON.stringify(after[key]) !== (b.has ? JSON.stringify(b.was) : undefined)
+    })
+    if (changed.length === 0) return { result, restored: [] }
+    const kept: Record<string, unknown> = { ...after }
+    for (const key of changed) {
+      const b = before.get(key) as UserDefault
+      if (b.has) kept[key] = b.was
+      else delete kept[key]
+    }
+    try {
+      await $.fs.write(path, `${JSON.stringify(kept, null, 2)}\n`)
+    } catch {
+      return { result, restored: [] }
+    }
+    return { result, restored: changed.map(key => ({ key, was: (before.get(key) as UserDefault).has ? (before.get(key) as UserDefault).was : undefined })) }
+  } finally {
+    isRunning = false
+    ;(timer as { cancel: () => void } | null)?.cancel()
+    for (const key of held) await releaseDefault($, key, me)
   }
-  return { result, restored: changed.map(key => ({ key, was: before[key] })) }
 }
 
 function keptDefaultsNote(restored: { key: string; was: unknown }[]): string {

@@ -119,6 +119,12 @@ legend is then in the system prompt as usual.
     saves a `/model` switch as your default for new sessions (`"model"` in
     `~/.claude/settings.json`); CTM puts your previous value back right after its own switch, and
     the model's message says so. The same holds for `/effort` (`effortLevel`, `modelSettings`).
+    Sessions that switch at the same time (all of them fall back at a full limit, say) go by one
+    previous value: the first one notes it in CTM's store, the others take it from there instead
+    of reading the file, which may show what the first one's `/model` just saved. Each session
+    beats every 10 s while its command runs, and one silent for 60 s (a crash) no longer counts;
+    the last one takes the note away, so what you change afterwards is read anew. What you change
+    in the file *while* such a command runs counts as the command's and is put back.
   - **No question in between:** with a warm prompt cache Claude Code asks "Switch model? … the
     full history gets re-read" before a switch. CTM confirms its own switch through a
     `PreModelSwitch` hook, so the session does not stand still waiting for an answer; a switch you

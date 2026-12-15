@@ -187,13 +187,18 @@ legend is then in the system prompt as usual.
 - `mcp__ctm__remote_control` `{ enabled, resumePrompt? }` – turns Remote Control (following and
   steering the session from the phone or claude.ai/code) on or off, e.g. when you tell the model
   "turn Remote Control off", or when its instructions say to turn it on for certain work.
-  - Runs as `/remote-control` at the end of the turn, **for this session only**; then the model gets
-    a message with the result and carries on (its `resumePrompt`, or "carry on and tell the user how
-    it went").
-  - `/remote-control` is a toggle without on/off. CTM reads the state from the command list
-    (while connected, the engine describes `/remote-control` as "Disconnect Remote Control"):
-    already as asked → nothing runs; afterwards the list confirms the change. Where the list cannot
-    be read, CTM goes by the engine's answer and, if it went the other way, runs it once more.
+  - Runs at the end of the turn, **for this session only**; then the model gets a message with the
+    result and carries on (its `resumePrompt`, or "carry on and tell the user how it went").
+  - Off runs as `/remote-control off`, which disconnects without a dialog. The bare
+    `/remote-control` opens a dialog while connected (Disconnect this session · Show QR code ·
+    Continue) that a plugin cannot answer: until 0.18.2 CTM ran it for off too, so the dialog
+    stayed on your screen and Remote Control stayed on. On runs the bare command, and only where
+    Remote Control is not on already.
+  - CTM reads the state from the command list (while connected, the engine describes
+    `/remote-control` as "Disconnect Remote Control"): already as asked → nothing runs; afterwards
+    the list confirms the change. Where the list cannot be read, CTM goes by the engine's answer
+    and, where an older engine took the command as a toggle and went the other way, runs it once
+    more.
   - If it fails (not available in this session, disabled by the organization, not signed in, …),
     the engine's answer comes back verbatim, so the model can report it.
   - Main agent only, no gap; joins a reset, model switch, effort or Ultracode change scheduled in

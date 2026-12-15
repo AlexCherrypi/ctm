@@ -70,6 +70,8 @@ type WorldOpts = {
   remoteOn?: boolean // Remote Control connected at the start
   refuseRemote?: string // what /remote-control answers where it is not available
   noRemote?: boolean // no /remote-control command in this session
+  remoteToggle?: boolean // an older engine: /remote-control is a toggle, whatever follows it
+  remoteNoOff?: boolean // an engine that does not know "off": it opens its dialog while connected
   noCommandList?: boolean // $.command.list refused
   // As in a remote session: an effort change turns Ultracode off, and says so.
   effortTurnsUltracodeOff?: boolean
@@ -188,10 +190,22 @@ function world(on: On, initial: Usage = USAGE, opts: WorldOpts = {}) {
       return { text: `Set effort level to ${e.args} (this session only): …${opts.effortTurnsUltracodeOff ? ' · Ultracode off' : ''}` }
     }
     if (e.command === 'remote-control') {
-      // A toggle, as /remote-control is: connects when off, disconnects when on.
       if (opts.refuseRemote) return { text: opts.refuseRemote }
-      opts.remoteOn = !opts.remoteOn
-      return { text: opts.remoteOn ? 'Remote Control connected · claude.ai/code/session_x' : 'Remote Control disconnected' }
+      if (opts.remoteToggle) {
+        // An older engine: connects when off, disconnects when on.
+        opts.remoteOn = !opts.remoteOn
+        return { text: opts.remoteOn ? 'Remote Control connected · claude.ai/code/session_x' : 'Remote Control disconnected' }
+      }
+      // As 2.1.347 answers: "off" disconnects or says it is off already; bare, it connects
+      // when off and opens a dialog while connected (no text, nothing changes).
+      if (/^(off|disconnect)$/.test(e.args.trim()) && !opts.remoteNoOff) {
+        if (!opts.remoteOn) return { text: 'Remote Control is already off.' }
+        opts.remoteOn = false
+        return { text: 'Remote Control disconnected.' }
+      }
+      if (opts.remoteOn) return {}
+      opts.remoteOn = true
+      return { text: 'Remote Control connected · claude.ai/code/session_x' }
     }
     if (e.command === 'model') {
       // As /model answers: an unknown name or a policy refusal leaves the model as it was.
@@ -1782,8 +1796,8 @@ describe('remote_control', () => {
     expect(String((await $.tool.call({ tool: 'mcp__ctm__models' } as never)).result)).toContain('- Remote Control: on')
   })
 
-  test('already as asked: the toggle is run again to put it back', async ($, on) => {
-    const seen = world(on, USAGE, { remoteOn: true, noCommandList: true })
+  test('already as asked on an engine that toggles: it is run again to put it back', async ($, on) => {
+    const seen = world(on, USAGE, { remoteOn: true, noCommandList: true, remoteToggle: true })
     const clock = mock.clock(on, { now: 1_000_000 })
     on('turn.complete', () => ({ text: '' }) as never)
     await $.tool.call(rc({ enabled: true }))
@@ -1823,15 +1837,66 @@ describe('remote_control', () => {
     expect(String(r.result)).toContain('not available in this session')
   })
 
-  test('turns it off', async ($, on) => {
-    const seen = world(on, USAGE, { remoteOn: true })
+  test('turns it off with the word off, which opens no dialog', async ($, on) => {
+    const opts = { remoteOn: true }
+    const seen = world(on, USAGE, opts)
     const clock = mock.clock(on, { now: 1_000_000 })
     on('turn.complete', () => ({ text: '' }) as never)
     await $.tool.call(rc({ enabled: false }))
     await $.turn.complete(turn)
     await clock.advance(2_000)
-    expect(seen.commands).toEqual(['remote-control'])
-    expect(seen.prompts[0]).toContain('[CTM] Remote Control was turned off as you scheduled.')
+    expect(seen.commands).toEqual(['remote-control off'])
+    expect(opts.remoteOn).toBe(false)
+    expect(seen.prompts[0]).toContain('[CTM] Remote Control was turned off as you scheduled. The engine answered: "Remote Control disconnected."')
+  })
+
+  test('off where the command list cannot be read: one run, also when it was off already', async ($, on) => {
+    const seen = world(on, USAGE, { remoteOn: false, noCommandList: true })
+    const clock = mock.clock(on, { now: 1_000_000 })
+    on('turn.complete', () => ({ text: '' }) as never)
+    await $.tool.call(rc({ enabled: false }))
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.commands).toEqual(['remote-control off'])
+    expect(seen.prompts[0]).toContain('[CTM] Remote Control was already off; it stays off. The engine answered: "Remote Control is already off."')
+  })
+
+  test('off on an engine that toggles and was off already: put back', async ($, on) => {
+    const opts = { remoteOn: false, noCommandList: true, remoteToggle: true }
+    const seen = world(on, USAGE, opts)
+    const clock = mock.clock(on, { now: 1_000_000 })
+    on('turn.complete', () => ({ text: '' }) as never)
+    await $.tool.call(rc({ enabled: false }))
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.commands).toEqual(['remote-control off', 'remote-control off'])
+    expect(opts.remoteOn).toBe(false)
+    expect(seen.prompts[0]).toContain('[CTM] Remote Control was already off; it stays off.')
+  })
+
+  test('off on an engine that opens its dialog instead: the failure names the dialog', async ($, on) => {
+    const opts = { remoteOn: true, remoteNoOff: true }
+    const seen = world(on, USAGE, opts)
+    const clock = mock.clock(on, { now: 1_000_000 })
+    on('turn.complete', () => ({ text: '' }) as never)
+    await $.tool.call(rc({ enabled: false }))
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.commands).toEqual(['remote-control off'])
+    expect(opts.remoteOn).toBe(true)
+    expect(seen.prompts[0]).toContain(
+      '[CTM] Turning Remote Control off as you scheduled failed. Command: /remote-control off – the engine answered: nothing. Remote Control is still on. The engine may have opened its Remote Control dialog instead',
+    )
+  })
+
+  test('on never runs the bare command where the list says it is on: no dialog', async ($, on) => {
+    const seen = world(on, USAGE, { remoteOn: true })
+    const clock = mock.clock(on, { now: 1_000_000 })
+    on('turn.complete', () => ({ text: '' }) as never)
+    await $.tool.call(rc({ enabled: true }))
+    await $.turn.complete(turn)
+    await clock.advance(2_000)
+    expect(seen.commands).toEqual([])
   })
 
   test('a failure comes back with the engine answer verbatim', async ($, on) => {

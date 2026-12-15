@@ -189,7 +189,9 @@ legend is then in the system prompt as usual.
   "turn Remote Control off", or when its instructions say to turn it on for certain work.
   - Runs at the end of the turn, **for this session only**; then the model gets a message with the
     result and carries on (its `resumePrompt`, or "carry on and tell the user how it went").
-  - Off runs as `/remote-control off`, which disconnects without a dialog. The bare
+  - Off runs as `/remote-control off`, which disconnects without a dialog from Claude Code
+    2.1.347 on (older versions open the dialog for it too: restart the session onto a current
+    one). The bare
     `/remote-control` opens a dialog while connected (Disconnect this session · Show QR code ·
     Continue) that a plugin cannot answer: until 0.18.2 CTM ran it for off too, so the dialog
     stayed on your screen and Remote Control stayed on. On runs the bare command, and only where

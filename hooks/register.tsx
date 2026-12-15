@@ -1888,18 +1888,22 @@ async function setUltracode($: EngineInterface, on: boolean): Promise<{ ok: bool
   }
 }
 
-// Remote Control through /remote-control – a toggle: it connects when off and disconnects
-// when on, takes no on/off argument, and the engine offers plugins no way to read its
-// state. So CTM runs it once and reads the answer: where it went the other way (Remote
-// Control was already as asked), it runs it again to put it back. An answer that says
-// neither – refused by policy, not available here, not signed in, a dialog – comes back
-// verbatim, and Remote Control is taken as unchanged.
+// Remote Control through /remote-control. Bare, it connects when off; while connected it
+// opens a dialog (Disconnect · Show QR code · Continue) that nobody answers for a plugin –
+// the person finds it on their screen and Remote Control stays on. `/remote-control off`
+// disconnects without a dialog and says so where it is off already, so off always goes with
+// that word. On has no word of its own: it runs bare, and only where the command list does
+// not say Remote Control is on already. The engine offers plugins no way to read the state
+// but the command list; where that cannot be read, CTM goes by the answer, and where an
+// older engine took the command as a toggle and went the other way, it runs it again to
+// put it back. An answer that says neither – refused by policy, not available here, not
+// signed in, a dialog – comes back verbatim, and Remote Control is taken as unchanged.
 function remoteAnswer(text: string): 'on' | 'off' | null {
   // Wordings as the engine has them, e.g. "Remote Control is disabled by your organization's
   // policy.", "… is not available inside a cloud session.", "… could not verify the signed-in
   // account", "… denied: …", "… asks for a one-time confirmation …, and this session can't show it".
   if (/\b(not available|disabled|unavailable|only available|must be logged in|not logged in|failed|failure|error|denied|invalid|unexpected|cannot|can't|can\u2019t|could not|couldn't|unable)\b/i.test(text)) return null
-  if (/\bdisconnect(ed|ing)?\b|\bnot connected\b|\b(turned|is now|now|is) off\b|\bstopped\b/i.test(text)) return 'off'
+  if (/\bdisconnect(ed|ing)?\b|\bnot connected\b|\b(turned|is now|now|is|already) off\b|\bstopped\b/i.test(text)) return 'off'
   if (/\b(connected|connecting|active|enabled|ready|running|started|turned on|is now on)\b|claude\.ai\/code/i.test(text)) return 'on'
   return null
 }
@@ -1929,10 +1933,11 @@ function describeRemote(state: RemoteState | null): string {
   return `unknown – the command list could not be read${lastRemoteControl === null ? '' : `; CTM last saw it ${lastRemoteControl ? 'on' : 'off'}`}`
 }
 
-async function runRemoteControl($: EngineInterface): Promise<{ text: string; state: 'on' | 'off' | null }> {
+// `args`: "off" to disconnect; "" the bare command, which connects when off.
+async function runRemoteControl($: EngineInterface, args = ''): Promise<{ text: string; state: 'on' | 'off' | null }> {
   let text = ''
   try {
-    const r = await $.command.run({ command: 'remote-control' })
+    const r = await $.command.run(args ? { command: 'remote-control', args } : { command: 'remote-control' })
     refusedBy(r)
     text = (r.text ?? '').trim()
   } catch (err) {
@@ -1943,40 +1948,48 @@ async function runRemoteControl($: EngineInterface): Promise<{ text: string; sta
 
 async function setRemoteControl($: EngineInterface, on: boolean): Promise<{ ok: boolean; note: string }> {
   const want = on ? 'on' : 'off'
+  const args = on ? '' : 'off'
+  const typed = args ? `/remote-control ${args}` : '/remote-control'
   const failed = (text: string, extra = '') =>
-    `[CTM] Turning Remote Control ${want} as you scheduled failed. Command: /remote-control – the engine answered: ` +
+    `[CTM] Turning Remote Control ${want} as you scheduled failed. Command: ${typed} – the engine answered: ` +
     `${text ? `"${text}"` : 'nothing'}.${extra} Tell the user if they asked for it.`
+  // The engine answered nothing and Remote Control is still on: it opened its dialog.
+  const dialog = (text: string) =>
+    text ? '' : ' The engine may have opened its Remote Control dialog instead: the user can pick "Disconnect this session" there, or close it with Esc.'
+  // A command run for a plugin may come back without the line it printed.
+  const said = (text: string) => (text ? ` The engine answered: "${text}"` : '')
   const before = await remoteStatus($)
   if (before === want) {
     return { ok: true, note: `[CTM] Remote Control was already ${want}; nothing to do.` }
   }
-  const first = await runRemoteControl($)
+  const first = await runRemoteControl($, args)
   // Where the command list can be read it is the witness: as asked, or unchanged (failed).
   if (before === 'on' || before === 'off') {
     const after = await remoteStatus($)
     if (after === want) {
       lastRemoteControl = on
-      return { ok: true, note: `[CTM] Remote Control was turned ${want} as you scheduled. The engine answered: "${first.text}"` }
+      return { ok: true, note: `[CTM] Remote Control was turned ${want} as you scheduled.${said(first.text)}` }
     }
-    if (after === before) return { ok: false, note: failed(first.text, ` Remote Control is still ${before}.`) }
+    if (after === before) return { ok: false, note: failed(first.text, ` Remote Control is still ${before}.${before === 'on' ? dialog(first.text) : ''}`) }
   }
   if (first.state === null) return { ok: false, note: failed(first.text, ' Remote Control is taken as unchanged.') }
   if (first.state === want) {
     lastRemoteControl = on
-    return { ok: true, note: `[CTM] Remote Control was turned ${want} as you scheduled. The engine answered: "${first.text}"` }
+    return { ok: true, note: `[CTM] Remote Control ${/\balready\b/i.test(first.text) ? `was already ${want}; it stays ${want}` : `was turned ${want} as you scheduled`}.${said(first.text)}` }
   }
-  // It was already as asked, and the toggle went the other way: put it back.
-  const back = await runRemoteControl($)
+  // It was already as asked, and an engine that takes the command as a toggle went the
+  // other way: put it back.
+  const back = await runRemoteControl($, args)
   if (back.state === want) {
     lastRemoteControl = on
-    return { ok: true, note: `[CTM] Remote Control was already ${want}; it stays ${want}. The engine answered: "${back.text}"` }
+    return { ok: true, note: `[CTM] Remote Control was already ${want}; it stays ${want}.${said(back.text)}` }
   }
   lastRemoteControl = first.state === 'on'
   return {
     ok: false,
     note: failed(
       back.text,
-      ` Remote Control was already ${want}; the first /remote-control turned it ${first.state} ("${first.text}"), and turning it back failed – it is now likely ${first.state}.`,
+      ` Remote Control was already ${want}; the first ${typed} turned it ${first.state} ("${first.text}"), and turning it back failed – it is now likely ${first.state}.`,
     ),
   }
 }
